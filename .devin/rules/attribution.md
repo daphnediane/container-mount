@@ -1,6 +1,6 @@
 ---
 trigger: model_decision
-description: AI assistance attribution for commit messages
+description: AI assistance attribution for anything an agent writes or posts — commit messages, GitHub issues and comments, alert dismissals, review replies
 ---
 
 # AI Attribution
@@ -59,3 +59,20 @@ _Generated with [<agent name>](<agent URL>) (<model name>)._
 Use the same agent/model identification as the commit trailer. This
 applies only to issues created on this repository — never file issues on
 upstream or third-party projects unless the user explicitly asks.
+
+## Short-Form Messages
+
+Length-limited or single-line text posted by an AI agent — code-scanning
+alert dismissal comments (280-character limit), review-thread resolutions,
+and similar short notes — uses a compact inline attribution at the end
+instead of the horizontal-rule footer:
+
+```
+<message> -- _Written by <agent name> (<model name>)_
+```
+
+For example:
+
+```
+Not a credential or account secret. -- _Written by Devin (Claude Opus 5.5)_
+```
