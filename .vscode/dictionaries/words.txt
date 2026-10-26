@@ -176,6 +176,7 @@ readlinkat
 reflink
 reflinked
 reflinks
+reformatters
 relatime
 removexattr
 RENAME_NOREPLACE

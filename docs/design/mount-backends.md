@@ -268,7 +268,7 @@ when its state *changes* under a mount is not settled. Where the plugin
 owns the lifecycle it can coordinate; where upstream does, it can only
 notice afterwards.
 
-**Concerns**
+#### Concerns
 
 - **Start under a stopped-target mount.** A snapshot mount survives a
   `start` but silently diverges from the live system. An exclusive
@@ -299,7 +299,7 @@ notice afterwards.
   FSKit agent) owns it; helpers must be labeled so a crashed owner's
   leftovers can be found and pruned.
 
-**Open decisions**
+#### Open decisions
 
 1. Which stopped targets the first version covers — images and
    never-booted containers (immutable, snapshot only) are the easy

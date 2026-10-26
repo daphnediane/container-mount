@@ -158,4 +158,3 @@ has to span compile + collect.
   the verified tag.
 - Every run re-checks HEAD, version, and tree status before bundling,
   so a checkout that moved mid-build fails before anything is signed.
-
