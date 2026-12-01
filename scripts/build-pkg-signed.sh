@@ -5,9 +5,18 @@
 # GPG_KEY_ID there additionally signs the binstall tarball with gpg.
 # Upload the result over the draft release with
 # scripts/upload-release-artifacts.sh (docs/design/release.md).
-# Extra args pass through (--skip-build, --allow-dirty, etc).
+# --no-notarize signs everything but skips the notary submission, for
+# testing the signed install without the round trip; the upload script
+# refuses the result. Other args pass through (--skip-build,
+# --allow-dirty, etc).
 set -eu
 cd "$(dirname "$0")/.."
+
+NOTARIZE=1
+for arg in "$@"; do
+    shift
+    if [ "$arg" = --no-notarize ]; then NOTARIZE=; else set -- "$@" "$arg"; fi
+done
 
 CONF=packaging/signing.local.conf
 if [ ! -f "$CONF" ]; then
@@ -17,7 +26,11 @@ fi
 . "$CONF"
 
 missing=
-for v in CODESIGN_IDENTITY PKG_SIGN_IDENTITY NOTARY_PROFILE; do
+if [ -z "$NOTARIZE" ]; then
+    NOTARY_PROFILE=
+    echo "--no-notarize: signed but not notarized — for testing, not release" >&2
+fi
+for v in CODESIGN_IDENTITY PKG_SIGN_IDENTITY ${NOTARIZE:+NOTARY_PROFILE}; do
     eval "val=\${$v:-}"
     [ -n "$val" ] || missing="$missing $v"
 done

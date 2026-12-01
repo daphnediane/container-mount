@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use container_mount::mode;
 use container_mount::servers::{self, Platform};
 use sha2::{Digest, Sha256};
 
@@ -81,7 +82,7 @@ impl Plan {
     fn current(&self) -> bool {
         fs::read_to_string(self.dir.join("config.toml")).is_ok_and(|c| c == config_toml())
             && same_bytes(&self.bin(), &self.exe)
-            && fs::metadata(self.bin()).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            && fs::metadata(self.bin()).is_ok_and(|m| m.permissions().mode() & mode::S_IXUGO != 0)
             && self
                 .servers
                 .iter()
@@ -301,7 +302,7 @@ fn copy_executable(src: &Path, dest: &Path) -> Result<()> {
         fs::remove_file(dest).map_err(|e| permission_hint(e, dest))?;
     }
     fs::copy(src, dest).map_err(|e| permission_hint(e, dest))?;
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
+    fs::set_permissions(dest, fs::Permissions::from_mode(mode::EXECUTABLE_MODE))
         .map_err(|e| permission_hint(e, dest))?;
     Ok(())
 }
@@ -556,8 +557,8 @@ mod tests {
             .path()
             .join("mount/libexec/container-mount/aarch64-unknown-linux-musl/container-mount");
         assert_eq!(
-            fs::metadata(&server).unwrap().permissions().mode() & 0o777,
-            0o755
+            fs::metadata(&server).unwrap().permissions().mode() & mode::ACCESSPERMS,
+            mode::EXECUTABLE_MODE
         );
         // The plugin copy finds its bundled servers by the prefix rule.
         assert_eq!(

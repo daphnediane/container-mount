@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use container_mount::connect::Stream;
+use container_mount::mode;
 use container_mount::proto::*;
 
 use container_mount::users;
@@ -279,8 +280,9 @@ fn present(st: &libc::stat, hidden: bool) -> Attr {
     if hidden {
         return Attr {
             ino: st.st_ino as u64,
+            dev: st.st_dev as u64,
             kind: FileKind::Dir,
-            perm: 0o555,
+            perm: mode::READ_ONLY_DIRECTORY_MODE,
             nlink: 2,
             uid: 0,
             gid: 0,
@@ -295,8 +297,9 @@ fn present(st: &libc::stat, hidden: bool) -> Attr {
     }
     Attr {
         ino: st.st_ino as u64,
+        dev: st.st_dev as u64,
         kind: FileKind::from_mode(st.st_mode as u32).unwrap_or(FileKind::File),
-        perm: st.st_mode as u32 & 0o7777,
+        perm: st.st_mode as u32 & mode::ALLPERMS,
         nlink: st.st_nlink as u64,
         uid: st.st_uid,
         gid: st.st_gid,
@@ -721,7 +724,7 @@ impl Conn {
                 let p = self.node(parent)?.writable()?;
                 let c = cname(&name)?;
                 // SAFETY: `c` is NUL-terminated; parent fd is live.
-                cvt(unsafe { libc::mkdirat(p.raw(), c.as_ptr(), perm & 0o7777) })?;
+                cvt(unsafe { libc::mkdirat(p.raw(), c.as_ptr(), perm & mode::ALLPERMS) })?;
                 self.chown_new(&p, &c)?;
                 let (node, attr) = self.lookup_fd(&p, &c)?;
                 Ok(Reply::Entry { node, attr })
@@ -993,7 +996,7 @@ impl Conn {
             p.raw(),
             &c,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NOCTTY,
-            st.st_mode & 0o7777,
+            st.st_mode & mode::ALLPERMS,
         )?);
         match self.copy_fill(&s, &df, &st, flags) {
             Err(e) => {
@@ -1141,7 +1144,7 @@ impl Conn {
             p.raw(),
             c,
             base | libc::O_CREAT | libc::O_EXCL,
-            perm & 0o7777,
+            perm & mode::ALLPERMS,
         ) {
             Ok(fd) => (fd, true),
             Err(e) if e == Errno::EEXIST && !exclusive => (openat(p.raw(), c, base, 0)?, false),
@@ -1169,7 +1172,7 @@ impl Conn {
                 return Err(Errno::EOPNOTSUPP);
             }
             // SAFETY: `path` is NUL-terminated; chmod has no fd form for O_PATH.
-            cvt(unsafe { libc::chmod(path.as_ptr(), perm & 0o7777) })?;
+            cvt(unsafe { libc::chmod(path.as_ptr(), perm & mode::ALLPERMS) })?;
         }
         if set.uid.is_some() || set.gid.is_some() {
             let (u, g) = (set.uid.unwrap_or(u32::MAX), set.gid.unwrap_or(u32::MAX));
@@ -1347,7 +1350,10 @@ fn bind_unix(socket: &Path) -> io::Result<UnixListener> {
         // SAFETY: geteuid/getegid cannot fail.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         std::os::unix::fs::lchown(dir, Some(uid), Some(gid))?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(
+            dir,
+            fs::Permissions::from_mode(mode::PRIVATE_DIRECTORY_MODE),
+        )?;
     }
     match fs::remove_file(socket) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),

@@ -775,8 +775,9 @@ mod tests {
     fn attr(ino: u64, kind: FileKind) -> Attr {
         Attr {
             ino,
+            dev: 1,
             kind,
-            perm: 0o755,
+            perm: crate::mode::EXECUTABLE_MODE,
             nlink: 1,
             uid: 0,
             gid: 0,

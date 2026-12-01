@@ -78,6 +78,8 @@ usage: container-mount [--dev] [--timeout SECS]
              [--version V] [--dry-run] [--force]
   plugin ... the `container mount` plugin interface, uninstalled
              (macOS; `plugin --help`)
+  fskit ...  the FSKit mount front end (macOS, `fskit` feature;
+             `fskit --help`)
   install-all [--plugin-dir DIR] [--no-plugin] [--no-fetch]
              fetch this release's servers if missing and register the
              `container mount` plugin (macOS; sudo only if needed)
@@ -251,6 +253,10 @@ fn real_main() -> Result<()> {
                     .collect::<Vec<_>>(),
             )
         }
+        #[cfg(all(target_os = "macos", feature = "fskit"))]
+        "fskit" => plugin::fskit::run(&rest[1..]),
+        #[cfg(not(all(target_os = "macos", feature = "fskit")))]
+        "fskit" => bail!("this container-mount was built without the `fskit` feature"),
         "ls" | "stat" | "get" | "put" | "cp" | "check" | "user" => {
             let (c, via) = connect_client(&o)?;
             fscli::run(cmd, &rest[1..], &c, &via, o.peer_requirement.is_some())

@@ -8,6 +8,33 @@ and audited against the commit log.
 
 ## 0.2.0-dev
 
+### Added
+
+- **FSKit front end (preview, `fskit` cargo feature):** real mount points
+  through a pure-Rust FSKit module — `mount -F -t containermount -o
+  OPTIONS container-mount://TARGET DIR` — with a launchd agent that
+  starts and dials the server, all shipped as one
+  `ContainerMount.app` (`scripts/build-fskit.sh`, then `ContainerMount
+  fskit install`). Mount options: `symlinks=guarded` (default; links
+  stay inside the volume), `symlinks=shares` (links into the
+  container's own host shares resolve to the host path), and
+  `symlinks=native` (verbatim, for trusted distros); `user=`,
+  `owners=guest|mapped`, `xattrs=user|all|off`, `rdonly`, `name=`.
+  Defaults are the safe choices and each relaxation is a named opt-in:
+  mounts come up `noowners,nosuid,nodev` like other macOS user mounts,
+  presented modes drop setuid/setgid unless `-o suid` (not yet
+  effective on a live mount), and devices show
+  as plain files. The module needs a provisioning profile for the FSKit
+  entitlement, even for local testing. Mounting and reading an alpine
+  container is verified end to end; writes, `attach`/`detach`, and the
+  signed `.pkg` come later ([#7]).
+
+### Changed
+
+- The protocol's attributes carry the guest device (`dev`), so a mount
+  can tell files on different guest filesystems apart. A wire change:
+  0.1.0 servers and clients refuse 0.2.0 ones, as with any release.
+
 ## 0.1.0 -- 2026-10-26
 
 First release of container-mount, the `\\wsl$`-style file bridge split
@@ -87,3 +114,4 @@ that differ on the wire apart, with a clear error.
 
 [#2]: https://github.com/daphnediane/container-mount/issues/2
 [#3]: https://github.com/daphnediane/container-mount/issues/3
+[#7]: https://github.com/daphnediane/container-mount/issues/7

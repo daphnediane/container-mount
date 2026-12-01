@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ContainerMount.app: hosts the FSKit module (Contents/Extensions) and
+     is the agent's executable (`fskit agent`, started by launchd).
+     scripts/build-fskit.sh fills in @VERSION@ and @BUNDLE_VERSION@
+     (numeric only, as CFBundleVersion must be). docs/design/fskit.md -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>ContainerMount</string>
+	<key>CFBundleExecutable</key>
+	<string>ContainerMount</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.daphnediane.container-mount</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ContainerMount</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>@BUNDLE_VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

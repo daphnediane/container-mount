@@ -62,6 +62,45 @@ generates the token, and passes the client its arguments.
 - **Guest root sees the session token.** The server's initial
   environment stays readable in `/proc/<pid>/environ` to guest root —
   who already has every file the token unlocks.
+- **The FSKit agent starts servers for any same-user caller that
+  passes its peer pin.** `ContainerMount fskit agent` is a launchd Mach
+  service that inspects, copies into, and execs a root server in any
+  running container, then hands back the stream and token — the
+  plugin's own reach. It pins the module's code identifier and the
+  module pins the agent's, by identifier only (not yet the team);
+  either way a same-user process could run `container mount` itself
+  ([fskit.md](fskit.md#the-agent)).
+- **FSKit mounts ignore ownership by default.** A user's `mount -F`
+  comes up `noowners` (with `nosuid,nodev`), the macOS convention for
+  removable volumes: every guest file appears owned by whoever looks,
+  and only mode bits apply, so guest-root-only files such as
+  `/etc/shadow` are readable through the mount. That is no new reach
+  for the mounting user, who can already `container exec -u` as any
+  guest user, but the mount point should stay under a private
+  directory (`~/mnt`), since other host users who can reach it get the
+  same view. `-o owners` turns enforcement on against *host* ids: guest
+  uid 0 is host root, and image uids and gids land on whichever Mac
+  accounts and groups share the number, which then get owner or group
+  access to those files — so it is only for distros whose ids are
+  aligned with the host on purpose ([fskit.md](fskit.md#owners)).
+- **`-o suid` keeps guest setuid/setgid bits.** FSKit mount defaults
+  are the safe ones and each relaxation is a named, per-mount opt-in;
+  `suid` is the sharpest. The module strips the bits unless asked. A
+  user's mount stays kernel-`nosuid` regardless, so there the bits are
+  only shown (for faithful `rsync -a` copies), but a root mount with
+  `-o suid` runs a guest-root setuid binary as host root — guest
+  content choosing host-root code. Only for images the user would run
+  as root anyway ([fskit.md](fskit.md#mount-options)).
+- **`symlinks=native` turns guest link text into host paths.** The
+  mount option exists for trusted distros whose links are meant to name
+  host paths, and it drops the confinement guarantee for that mount:
+  the host kernel resolves guest-chosen targets anywhere, with the
+  user's permissions. It is per mount and never the default.
+  `symlinks=shares` widens confinement only to host paths the guest's
+  own virtiofs shares already reach ([fskit.md](fskit.md#symlinks)).
+  The modes govern only what the host reads back and follows. Writing
+  a link from the host stores its text verbatim in every mode (relative
+  or absolute, dangling or not), and the guest sees exactly that text.
 - **Symlink confinement is a display/export guarantee, not a jail.**
   It keeps a *mount* or `get` from silently landing on a host path; a
   user with guest access can always create links — the client just
@@ -100,6 +139,18 @@ it:
    the handshake, and the plugin refuses rather than retrying.
    Internals the plugin depends on are listed, with their version gate,
    in [container-internals.md](container-internals.md).
+6. **The FSKit module is the same trusted side** — it links
+   `client.rs`, so a mount gets every check above, and it adds the
+   mount-only ones: link targets presented under the mount's symlink
+   mode, with relative ones counted from the item tree the kernel walked
+   (never deeper than the volume; a server that claims a directory
+   is its own ancestor is refused); setuid/setgid dropped from presented
+   modes unless the mount opts in with `suid`, even though user mounts
+   come up `nosuid,nodev` already; devices shown as plain files; file ids unique per volume, so files on
+   different guest filesystems never pose as hard links; `rdonly`
+   refused in the module before any request goes out; and unknown mount
+   options failing the mount rather than being ignored
+   ([fskit.md](fskit.md)).
 
 <!-- cspell:ignore UPBK2H6LZM -->
 

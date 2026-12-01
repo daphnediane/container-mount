@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Ad-hoc signing (no profile): without the restricted fsmodule
+     entitlement the module builds and signs but can't be enabled, so
+     this set only serves build checks. The only reach beyond the
+     sandbox is a lookup of the agent's Mach service. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>io.github.daphnediane.container-mount.agent</string>
+	</array>
+</dict>
+</plist>

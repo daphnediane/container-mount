@@ -511,10 +511,10 @@ to the same message.
 
 ### Presenting the mount
 
-The FSKit module. Until that lands there is no first-party way to
-present a mount point, so the file verbs (the old `container distro
-fs` commands, generalized) come first and `container mount TARGET
-DIR` arrives with FSKit. macFUSE or FUSE-T could be an
+The FSKit module ([fskit.md](fskit.md)). Until it lands there is no
+first-party way to present a mount point, so the file verbs (the old
+`container distro fs` commands, generalized) come first and `container
+mount TARGET DIR` arrives with FSKit. macFUSE or FUSE-T could be an
 optional earlier back-end, at the cost of a third-party install.
 
 ## Why not virtiofs (or another standard protocol)

@@ -595,7 +595,10 @@ fn check_new_binary(_new: &Path, _installed: &Path, _force: bool) -> Result<()> 
 fn install_file(src: &Path, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension("part");
     std::fs::copy(src, &tmp).with_context(|| format!("cannot stage {}", dest.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(
+        &tmp,
+        std::fs::Permissions::from_mode(container_mount::mode::EXECUTABLE_MODE),
+    )?;
     std::fs::rename(&tmp, dest).with_context(|| format!("cannot install {}", dest.display()))?;
     Ok(())
 }

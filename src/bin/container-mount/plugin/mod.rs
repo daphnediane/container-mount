@@ -17,10 +17,13 @@
 
 mod cli;
 mod engine;
+#[cfg(feature = "fskit")]
+pub mod fskit;
 pub mod install;
 mod upstream;
 
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
@@ -30,6 +33,7 @@ use anyhow::{Context, Result, bail};
 use container_mount::client::Client;
 use container_mount::connect::Stream;
 use container_mount::dial::{self, APISERVER_REQUIREMENT};
+use container_mount::mode;
 use container_mount::proto;
 use container_mount::servers::{self, Platform};
 
@@ -406,6 +410,15 @@ impl Session {
 /// Deliver, start, and dial a server in running container `id` that
 /// owns new files as `user`.
 fn connect(dev: bool, id: &str, user: &str) -> Result<Client> {
+    let (fd, token, port) = launch(dev, id, user)?;
+    Client::handshake(Stream::Unix(UnixStream::from(fd)), &token)
+        .with_context(|| format!("vsock port {port} in {id} answered, but not as our server"))
+}
+
+/// [`connect`] up to the handshake: a stream to a freshly started server,
+/// its token, and its port — for the FSKit agent, whose module runs the
+/// handshake itself.
+fn launch(dev: bool, id: &str, user: &str) -> Result<(OwnedFd, [u8; 32], u32)> {
     let token = proto::random32().context("couldn't generate a session token")?;
     let random = proto::random32().context("couldn't pick a port")?;
     let port = PORTS.start + u32::from_le_bytes(random[..4].try_into()?) % PORTS.len() as u32;
@@ -433,7 +446,7 @@ fn connect(dev: bool, id: &str, user: &str) -> Result<Client> {
             SERVER_IDLE_SECS.into(),
         ],
     )?;
-    dial_and_handshake(id, port, &token)
+    Ok((dial_listening(id, port)?, token, port))
 }
 
 /// Copy the server for the VM's architecture into a fresh guest
@@ -452,7 +465,7 @@ fn deliver(dev: bool, id: &str, nonce: &str) -> Result<String> {
         std::fs::copy(&server, &bin)
             .with_context(|| format!("couldn't stage {}", server.display()))?;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode::EXECUTABLE_MODE))?;
         let dest = format!("{GUEST_DIR}/{nonce}");
         engine::copy_in(dev, &stage, id, &dest)?;
         Ok(format!("{dest}/container-mount"))
@@ -461,17 +474,13 @@ fn deliver(dev: bool, id: &str, nonce: &str) -> Result<String> {
     result
 }
 
-/// Dial `port` until the server listens, then handshake. A handshake
-/// failure is final: whatever answered isn't our server.
-fn dial_and_handshake(id: &str, port: u32, token: &[u8; 32]) -> Result<Client> {
+/// Dial `port` until the server listens. Whoever handshakes next must
+/// treat a failure as final: whatever answered isn't our server.
+fn dial_listening(id: &str, port: u32) -> Result<OwnedFd> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         match dial::dial(id, port, APISERVER_REQUIREMENT) {
-            Ok(fd) => {
-                return Client::handshake(Stream::Unix(UnixStream::from(fd)), token).with_context(
-                    || format!("vsock port {port} in {id} answered, but not as our server"),
-                );
-            }
+            Ok(fd) => return Ok(fd),
             Err(e) if Instant::now() >= deadline => {
                 return Err(e).context(format!("server in {id} never listened on port {port}"));
             }

@@ -193,8 +193,11 @@ writes `com.apple.*` attrs on every Finder copy.
 create/rename dentries are durable; `SyncFs` is `syncfs` on the
 filesystem hosting the node.
 
-**Attributes.** `ino, kind, perm, nlink, uid, gid, rdev, size, blocks,
-blksize, atime, mtime, ctime` from `fstat` on the node fd. `btime`
+**Attributes.** `ino, dev, kind, perm, nlink, uid, gid, rdev, size,
+blocks, blksize, atime, mtime, ctime` from `fstat` on the node fd. The
+served tree spans several guest filesystems whose inode numbers
+overlap, so only `(dev, ino)` names a file; the FSKit module turns it
+into a volume-unique file id ([fskit.md](fskit.md#item-model)). `btime`
 needs `statx` — the musl `libc` bindings don't expose the struct, so
 it goes through `libc::syscall` when it lands; a later capability.
 
@@ -221,8 +224,10 @@ if FSKit surfaces them.
 ## Guest server behavior
 
 **Identity and permissions.** The server runs as guest root so it can
-present the whole rootfs. It reports real ownership and modes; the
-*host kernel* enforces them against the calling user. Files and
+present the whole rootfs. It reports real ownership and modes, and
+the client decides what the host makes of them: the CLI applies them
+to copies, and an FSKit mount ignores ownership unless mounted
+`-o owners` ([fskit.md](fskit.md#owners)). Files and
 directories created from the host are `fchown`ed to the provisioned
 user when the caller supplies one (`serve --user`, or `--uid`/`--gid`).
 

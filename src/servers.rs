@@ -145,9 +145,9 @@ pub fn prefix_of_pub(exe: &Path) -> Option<PathBuf> {
 }
 
 /// The directory installed servers live in for `exe`:
-/// `<prefix>/libexec/container-mount`, or — when `exe` is itself a
-/// server at `…/container-mount/<triple>/container-mount` — that
-/// servers directory.
+/// `<prefix>/libexec/container-mount`, `Contents/Resources/container-mount`
+/// for the FSKit app's executable, or — when `exe` is itself a server at
+/// `…/container-mount/<triple>/container-mount` — that servers directory.
 #[must_use]
 pub fn server_dir_for(exe: &Path) -> Option<PathBuf> {
     let triple_dir = exe.parent()?;
@@ -159,6 +159,13 @@ pub fn server_dir_for(exe: &Path) -> Option<PathBuf> {
             .is_some_and(|t| Platform::ALL.iter().any(|p| p.triple() == t))
     {
         return Some(servers.to_path_buf());
+    }
+    // The FSKit app (`ContainerMount.app/Contents/MacOS/…`) carries its
+    // own servers, so module, agent, and servers stay one build.
+    if triple_dir.file_name() == Some(OsStr::new("MacOS"))
+        && servers.file_name() == Some(OsStr::new("Contents"))
+    {
+        return Some(servers.join("Resources").join("container-mount"));
     }
     prefix_of(exe).map(|p| p.join("libexec").join("container-mount"))
 }
@@ -330,6 +337,15 @@ mod tests {
                 "/opt/x/libexec/container-mount/x86_64-unknown-linux-musl/container-mount"
             )),
             Some(PathBuf::from("/opt/x/libexec/container-mount"))
+        );
+        // The FSKit app bundle keeps its servers in its Resources.
+        assert_eq!(
+            server_dir_for(Path::new(
+                "/Users/me/Applications/ContainerMount.app/Contents/MacOS/ContainerMount"
+            )),
+            Some(PathBuf::from(
+                "/Users/me/Applications/ContainerMount.app/Contents/Resources/container-mount"
+            ))
         );
         // A non-triple subdirectory is not mistaken for one.
         assert_eq!(

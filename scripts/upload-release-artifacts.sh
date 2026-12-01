@@ -31,6 +31,10 @@ pkgutil --check-signature "$pkg" | grep -q "Developer ID Installer" || {
     echo "$pkg is not Developer-ID signed — refusing to upload it as the signed asset" >&2
     exit 1
 }
+xcrun stapler validate -q "$pkg" || {
+    echo "$pkg has no stapled notarization ticket (a --no-notarize build?) — refusing to upload it" >&2
+    exit 1
+}
 codesign --verify --detached="$sig" "$tarball" || {
     echo "$sig does not verify against $tarball — refusing to upload it" >&2
     exit 1

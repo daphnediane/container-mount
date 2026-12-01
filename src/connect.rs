@@ -48,6 +48,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::client::Client;
+use crate::mode;
 use crate::proto::hex;
 
 /// `sun_path` is 104 bytes including the NUL.
@@ -188,7 +189,7 @@ fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
 /// never rename or remove entries).
 fn dir_keeps_leaf(st: &libc::stat) -> bool {
     st.st_mode & libc::S_IFMT == libc::S_IFDIR
-        && (st.st_mode & 0o022 == 0 || st.st_mode & 0o1000 != 0)
+        && (st.st_mode & (libc::S_IWGRP | libc::S_IWOTH) == 0 || st.st_mode & libc::S_ISVTX != 0)
 }
 
 /// The leaf itself must be a socket owned by us or root.
@@ -214,7 +215,8 @@ fn open_private_dir(dirfd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
     let meta = File::from(fd.try_clone()?).metadata()?;
     use std::os::unix::fs::MetadataExt;
     // SAFETY: getuid cannot fail.
-    if meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+    if meta.uid() != unsafe { libc::getuid() } || meta.mode() & (mode::S_IRWXG | mode::S_IRWXO) != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -232,8 +234,10 @@ fn open_private_dir(dirfd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
 fn base_ok(st: &libc::stat) -> bool {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    (st.st_uid == uid && st.st_mode & 0o077 == 0)
-        || (st.st_uid == 0 && st.st_mode & 0o7777 == 0o1777)
+    (st.st_uid == uid && st.st_mode & (libc::S_IRWXG | libc::S_IRWXO) == 0)
+        || (st.st_uid == 0
+            && st.st_mode & !libc::S_IFMT
+                == libc::S_ISVTX | libc::S_IRWXU | libc::S_IRWXG | libc::S_IRWXO)
 }
 
 /// Create (if needed) and verify `base/<SOCKET_NS>/s`, returning its
@@ -264,7 +268,7 @@ fn private_socket_dir(base: &Path) -> io::Result<PathBuf> {
         let c = cstr(comp.as_bytes())?;
         // SAFETY: `c` is NUL-terminated; fd is live. EEXIST is fine —
         // the open below verifies whatever is there.
-        if unsafe { libc::mkdirat(fd.as_raw_fd(), c.as_ptr(), 0o700) } < 0 {
+        if unsafe { libc::mkdirat(fd.as_raw_fd(), c.as_ptr(), libc::S_IRWXU) } < 0 {
             let e = io::Error::last_os_error();
             if e.raw_os_error() != Some(libc::EEXIST) {
                 return Err(e);
@@ -603,7 +607,11 @@ mod tests {
 
     fn scratch() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            d.path(),
+            std::fs::Permissions::from_mode(mode::PRIVATE_DIRECTORY_MODE),
+        )
+        .unwrap();
         d
     }
 
@@ -632,7 +640,7 @@ mod tests {
         std::fs::create_dir(d.path().join(SOCKET_NS)).unwrap();
         std::fs::set_permissions(
             d.path().join(SOCKET_NS),
-            std::fs::Permissions::from_mode(0o755),
+            std::fs::Permissions::from_mode(mode::EXECUTABLE_MODE),
         )
         .unwrap();
         assert!(
@@ -649,7 +657,11 @@ mod tests {
         );
 
         let open = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            open.path(),
+            std::fs::Permissions::from_mode(mode::EXECUTABLE_MODE),
+        )
+        .unwrap();
         assert!(
             private_socket_dir(open.path()).is_err(),
             "the base must be private or sticky-shared"

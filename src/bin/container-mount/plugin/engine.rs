@@ -62,6 +62,9 @@ pub struct Info {
     /// machine's provisioned account (`uid:gid`), else the container's
     /// init-process user (`NAME|UID[:GID]`); `None` means root.
     pub user: Option<String>,
+    /// Host directories shared in (virtiofs): `(guest destination, host
+    /// source)`, for the FSKit module's `symlinks=shares`.
+    pub shares: Vec<(String, String)>,
 }
 
 /// `container inspect ID`; failing that, a `container machine` named
@@ -119,6 +122,26 @@ fn init_user(c: &serde_json::Value) -> Option<String> {
     ))
 }
 
+/// `configuration.mounts` entries of type `virtiofs`.
+fn shares(c: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(mounts) = c
+        .pointer("/configuration/mounts")
+        .and_then(|m| m.as_array())
+    else {
+        return Vec::new();
+    };
+    mounts
+        .iter()
+        .filter(|m| m.pointer("/type/virtiofs").is_some())
+        .filter_map(|m| {
+            Some((
+                m.get("destination")?.as_str()?.to_owned(),
+                m.get("source")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 fn parse_inspect(json: &[u8]) -> Result<Info> {
     let v: serde_json::Value =
         serde_json::from_slice(json).context("unreadable `container inspect` output")?;
@@ -128,6 +151,7 @@ fn parse_inspect(json: &[u8]) -> Result<Info> {
         id: field("/configuration/id").context("`container inspect` has no id")?,
         state: field("/status/state").unwrap_or_else(|| "unknown".into()),
         user: init_user(c),
+        shares: shares(c),
     })
 }
 
@@ -208,7 +232,16 @@ mod tests {
                 id: "web".into(),
                 state: "running".into(),
                 user: None,
+                shares: Vec::new(),
             }
+        );
+        let json = br#"[{"configuration":{"id":"d","mounts":[
+                          {"destination":"/run","source":"","type":{"tmpfs":{}}},
+                          {"destination":"/Users/me","source":"/Users/me","type":{"virtiofs":{}}}]},
+                        "status":{"state":"running"}}]"#;
+        assert_eq!(
+            parse_inspect(json).unwrap().shares,
+            vec![("/Users/me".to_string(), "/Users/me".to_string())]
         );
         let json = br#"[{"configuration":{"id":"u","initProcess":{"user":{"raw":{"userString":"1000:1000"}}}},
                         "status":{"state":"running"}}]"#;
@@ -245,8 +278,9 @@ mod tests {
     fn test_private_temp_dir_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let d = private_temp_dir().unwrap();
-        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode()
+            & container_mount::mode::ACCESSPERMS;
         std::fs::remove_dir(&d).unwrap();
-        assert_eq!(mode, 0o700);
+        assert_eq!(mode, container_mount::mode::PRIVATE_DIRECTORY_MODE);
     }
 }

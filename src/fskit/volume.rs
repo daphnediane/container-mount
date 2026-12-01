@@ -1,0 +1,1034 @@
+/*
+ * Copyright (c) 2026 Daphne Pfister
+ * SPDX-License-Identifier: BSD-2-Clause
+ * See LICENSE file for full license text
+ */
+
+//! The mounted volume: an `FSVolume` subclass over one authenticated
+//! [`Client`] session (docs/design/fskit.md "Item model").
+//!
+//! Everything the host kernel learns about the guest passes through
+//! here, after the client's validation: names, attributes (with
+//! setuid/setgid dropped unless the mount says `suid`, and devices
+//! shown as plain files, since FSKit has no `rdev`), and link targets
+//! presented under the mount's [`symlink::Mode`].
+//!
+//! Calls are answered synchronously on FSKit's queue; the client
+//! pipelines requests from concurrent callers over its one connection.
+
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex};
+
+use block2::DynBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send};
+use objc2_foundation::{NSArray, NSData, NSError, NSInteger, NSObject, NSString, NSUUID};
+
+use super::options::{Options, Xattrs};
+use super::present::{FileIds, OwnerMap, ROOT_FILE_ID, xattr_to_guest, xattr_to_host};
+use super::sys::*;
+use super::tree::{Entry, Tree};
+use crate::client::{Client, Error as ClientError};
+use crate::mode;
+use crate::proto::{
+    Attr, CAP_DIR_SYNC, CAP_XATTR, FileHandle, FileKind, MAX_IO, OpenFlags, SetAttr, Time, TimeSet,
+};
+use crate::symlink::{self, Share};
+
+/// Server entries asked for per `ReadDir` while packing.
+const PAGE: u32 = 256;
+
+/// Directory-enumeration cookies: 0 and 1 are `.` and `..` (packed only
+/// when FSKit wants no attributes); a server cookie `c` is `c + 2`.
+const COOKIE_BASE: u64 = 2;
+
+/// The `f_fstypename` (`FSShortName`).
+pub const TYPE_NAME: &str = "containermount";
+
+type Reply0 = DynBlock<dyn Fn(*mut NSError)>;
+
+fn err_ptr(e: &Retained<NSError>) -> *mut NSError {
+    Retained::as_ptr(e).cast_mut()
+}
+
+fn errno(e: &ClientError) -> Retained<NSError> {
+    posix_error(e.darwin_errno())
+}
+
+// --- Items -----------------------------------------------------------------
+
+/// An open server handle and whether it allows writes.
+#[derive(Debug, Default)]
+struct Open {
+    fh: Option<FileHandle>,
+    write: bool,
+}
+
+pub struct ItemState {
+    entry: Arc<Entry>,
+    open: Mutex<Open>,
+}
+
+define_class!(
+    #[unsafe(super(FSItem, NSObject))]
+    #[name = "ContainerMountItem"]
+    #[ivars = ItemState]
+    pub struct Item;
+
+    unsafe impl NSObjectProtocol for Item {}
+);
+
+impl Item {
+    fn new(entry: &Arc<Entry>) -> Retained<Item> {
+        let this = Item::alloc().set_ivars(ItemState {
+            entry: Arc::clone(entry),
+            open: Mutex::new(Open::default()),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn entry(&self) -> &Arc<Entry> {
+        &self.ivars().entry
+    }
+}
+
+fn item(obj: &FSItem) -> Option<&Item> {
+    let any: &AnyObject = obj;
+    any.downcast_ref::<Item>()
+}
+
+// --- The volume -------------------------------------------------------------
+
+pub struct State {
+    client: Client,
+    tree: Tree<Retained<Item>>,
+    options: Options,
+    shares: Vec<Share>,
+    ids: FileIds,
+    owners: OwnerMap,
+}
+
+impl State {
+    fn read_only(&self) -> Result<(), Retained<NSError>> {
+        if self.options.read_only {
+            Err(posix_error(libc::EROFS))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn xattrs(&self) -> bool {
+        self.options.xattrs != Xattrs::Off && self.client.caps() & CAP_XATTR != 0
+    }
+
+    /// The entry's file id, remembered for its children's `parentID`.
+    fn file_id(&self, entry: &Entry, a: &Attr) -> u64 {
+        let id = if entry.parent().is_none() {
+            ROOT_FILE_ID
+        } else {
+            self.ids.id(a.dev, a.ino)
+        };
+        entry.set_file_id(id);
+        id
+    }
+
+    fn parent_id(&self, entry: &Entry) -> u64 {
+        match entry.parent() {
+            None => FSItemID::ParentOfRoot.0,
+            Some(p) if p.parent().is_none() => ROOT_FILE_ID,
+            Some(p) => match p.file_id() {
+                0 => self
+                    .client
+                    .getattr(p.node)
+                    .map_or(0, |a| self.file_id(&p, &a)),
+                id => id,
+            },
+        }
+    }
+
+    fn attributes(&self, entry: &Entry, a: &Attr) -> Retained<FSItemAttributes> {
+        let out = self.entry_attributes(a);
+        out.setFileID(FSItemID(self.file_id(entry, a)));
+        out.setParentID(FSItemID(self.parent_id(entry)));
+        out
+    }
+
+    /// Everything but the ids, which depend on the item's place.
+    fn entry_attributes(&self, a: &Attr) -> Retained<FSItemAttributes> {
+        let out = FSItemAttributes::new();
+        let (kind, ftype) = kind(a.kind);
+        let (uid, gid) = self.owners.to_host(a.uid, a.gid);
+        // No setuid/setgid unless the mount opted in (`-o suid`): a
+        // guest-root setuid binary must not run as host root just because
+        // a mount path lost the kernel's `nosuid` default.
+        let perm = if self.options.suid {
+            mode::ALLPERMS
+        } else {
+            mode::ALLPERMS & !(mode::S_ISUID | mode::S_ISGID)
+        };
+        out.setMode(ftype | (a.perm & perm));
+        out.setType(kind);
+        out.setLinkCount(a.nlink.min(u64::from(u32::MAX)) as u32);
+        out.setUid(uid);
+        out.setGid(gid);
+        out.setFlags(0);
+        out.setSize(if kind == FSItemType::File && a.kind != FileKind::File {
+            0
+        } else {
+            a.size
+        });
+        out.setAllocSize(a.blocks.saturating_mul(512));
+        out.setAccessTime(ts(a.atime));
+        out.setModifyTime(ts(a.mtime));
+        out.setChangeTime(ts(a.ctime));
+        out.setBirthTime(ts(a.ctime));
+        out
+    }
+
+    /// Record a server answer in the tree and return its item.
+    fn found(
+        &self,
+        parent: &Arc<Entry>,
+        name: &[u8],
+        node: u64,
+        kind: FileKind,
+    ) -> Result<Retained<Item>, Retained<NSError>> {
+        self.tree
+            .found(parent, name, node, kind, Item::new)
+            .map_err(|_| posix_error(libc::EIO))
+    }
+
+    /// The item's server handle, opened (or reopened) for `write`.
+    fn handle(&self, it: &Item, write: bool) -> Result<FileHandle, ClientError> {
+        let mut open = it.ivars().open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fh) = open.fh
+            && (open.write || !write)
+        {
+            return Ok(fh);
+        }
+        let fh = self.client.open(
+            it.entry().node,
+            OpenFlags {
+                read: true,
+                write,
+                ..OpenFlags::default()
+            },
+        )?;
+        if let Some(old) = open.fh.replace(fh) {
+            let _ = self.client.release(old);
+        }
+        open.write = write;
+        Ok(fh)
+    }
+
+    fn statistics(&self) -> Retained<FSStatFSResult> {
+        let out = FSStatFSResult::initWithFileSystemTypeName(
+            FSStatFSResult::alloc(),
+            &NSString::from_str(TYPE_NAME),
+        );
+        if let Ok(s) = self.client.statfs(crate::proto::ROOT) {
+            let bs = u64::from(s.bsize.max(512));
+            out.setBlockSize(bs as NSInteger);
+            out.setIoSize(MAX_IO as NSInteger);
+            out.setTotalBlocks(s.blocks);
+            out.setFreeBlocks(s.bfree);
+            out.setAvailableBlocks(s.bavail);
+            out.setUsedBlocks(s.blocks.saturating_sub(s.bfree));
+            out.setTotalBytes(s.blocks.saturating_mul(bs));
+            out.setFreeBytes(s.bfree.saturating_mul(bs));
+            out.setAvailableBytes(s.bavail.saturating_mul(bs));
+            out.setUsedBytes(s.blocks.saturating_sub(s.bfree).saturating_mul(bs));
+            out.setTotalFiles(s.files);
+            out.setFreeFiles(s.ffree);
+        }
+        out
+    }
+}
+
+/// FSKit type and `S_IFMT` bits. Devices become plain files: FSKit
+/// carries no `rdev`, and a device node the host kernel opened itself
+/// would bypass the server.
+fn kind(k: FileKind) -> (FSItemType, u32) {
+    match k {
+        FileKind::Dir => (FSItemType::Directory, mode::S_IFDIR),
+        FileKind::Symlink => (FSItemType::Symlink, mode::S_IFLNK),
+        FileKind::Fifo => (FSItemType::FIFO, mode::S_IFIFO),
+        FileKind::Socket => (FSItemType::Socket, mode::S_IFSOCK),
+        FileKind::File | FileKind::Char | FileKind::Block => (FSItemType::File, mode::S_IFREG),
+    }
+}
+
+fn ts(t: Time) -> Timespec {
+    Timespec {
+        tv_sec: t.sec as _,
+        tv_nsec: t.nsec as _,
+    }
+}
+
+fn time(t: Timespec) -> Time {
+    Time {
+        sec: t.tv_sec,
+        nsec: t.tv_nsec.clamp(0, 999_999_999) as u32,
+    }
+}
+
+define_class!(
+    #[unsafe(super(FSVolume, NSObject))]
+    #[name = "ContainerMountVolume"]
+    #[ivars = State]
+    pub struct Volume;
+
+    unsafe impl NSObjectProtocol for Volume {}
+
+    unsafe impl FSVolumePathConfOperations for Volume {
+        #[unsafe(method(maximumLinkCount))]
+        fn maximum_link_count(&self) -> NSInteger {
+            65000
+        }
+
+        #[unsafe(method(maximumNameLength))]
+        fn maximum_name_length(&self) -> NSInteger {
+            crate::proto::NAME_MAX as NSInteger
+        }
+
+        #[unsafe(method(restrictsOwnershipChanges))]
+        fn restricts_ownership_changes(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(truncatesLongNames))]
+        fn truncates_long_names(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(maximumFileSizeInBits))]
+        fn maximum_file_size_in_bits(&self) -> NSInteger {
+            64
+        }
+    }
+
+    unsafe impl FSVolumeCommonOperations for Volume {
+        #[unsafe(method_id(supportedVolumeCapabilities))]
+        fn supported_volume_capabilities(&self) -> Retained<FSVolumeSupportedCapabilities> {
+            let c = FSVolumeSupportedCapabilities::new();
+            c.setSupportsSymbolicLinks(true);
+            c.setSupportsHardLinks(true);
+            c.setSupportsSparseFiles(true);
+            c.setSupports2TBFiles(true);
+            c.setSupports64BitObjectIDs(true);
+            c.setSupportsHiddenFiles(false);
+            c.setDoesNotSupportImmutableFiles(true);
+            c.setCaseFormat(FSVolumeCaseFormat::Sensitive);
+            c
+        }
+
+        #[unsafe(method_id(volumeStatistics))]
+        fn volume_statistics(&self) -> Retained<FSStatFSResult> {
+            self.ivars().statistics()
+        }
+
+        #[unsafe(method(mountWithOptions:replyHandler:))]
+        fn mount(&self, _options: &FSTaskOptions, reply: &Reply0) {
+            reply.call((null_mut(),));
+        }
+
+        #[unsafe(method(unmountWithReplyHandler:))]
+        fn unmount(&self, reply: &DynBlock<dyn Fn()>) {
+            reply.call(());
+        }
+
+        #[unsafe(method(synchronizeWithFlags:replyHandler:))]
+        fn synchronize(&self, _flags: FSSyncFlags, reply: &Reply0) {
+            let s = self.ivars();
+            match s.client.caps() & CAP_DIR_SYNC != 0 && !s.options.read_only {
+                true => match s.client.syncfs(crate::proto::ROOT) {
+                    Ok(()) => reply.call((null_mut(),)),
+                    Err(e) => reply.call((err_ptr(&errno(&e)),)),
+                },
+                false => reply.call((null_mut(),)),
+            }
+        }
+
+        #[unsafe(method(reclaimItem:replyHandler:))]
+        fn reclaim(&self, it: &FSItem, reply: &Reply0) {
+            if let Some(it) = item(it) {
+                let s = self.ivars();
+                let open =
+                    std::mem::take(&mut *it.ivars().open.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some(fh) = open.fh {
+                    let _ = s.client.release(fh);
+                }
+                let n = s.tree.reclaim(it.entry());
+                if n > 0 {
+                    let _ = s.client.forget(it.entry().node, n);
+                }
+            }
+            reply.call((null_mut(),));
+        }
+    }
+
+    unsafe impl FSVolumeOperations for Volume {
+        #[unsafe(method(activateWithOptions:replyHandler:))]
+        fn activate(
+            &self,
+            _options: &FSTaskOptions,
+            reply: &DynBlock<dyn Fn(*mut FSItem, *mut NSError)>,
+        ) {
+            let tree = &self.ivars().tree;
+            match tree.handle(tree.root()) {
+                Some(it) => reply.call((Retained::as_ptr(&it).cast_mut().cast(), null_mut())),
+                None => reply.call((null_mut(), err_ptr(&posix_error(libc::EIO)))),
+            }
+        }
+
+        #[unsafe(method(deactivateWithOptions:replyHandler:))]
+        fn deactivate(&self, _options: FSDeactivateOptions, reply: &Reply0) {
+            reply.call((null_mut(),));
+        }
+
+        #[unsafe(method(lookupItemNamed:inDirectory:replyHandler:))]
+        fn lookup(
+            &self,
+            name: &FSFileName,
+            dir: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let Some(dir) = item(dir) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            let bytes = name.to_bytes();
+            let found = match bytes.as_slice() {
+                b"." => Ok(dir.retain()),
+                // From the tree, never the server: `..` is where the kernel
+                // walked from, which is what symlink depth is counted against.
+                b".." => {
+                    let up = dir
+                        .entry()
+                        .parent()
+                        .unwrap_or_else(|| Arc::clone(s.tree.root()));
+                    s.tree.handle(&up).ok_or_else(|| posix_error(libc::ENOENT))
+                }
+                _ => match s.client.lookup(dir.entry().node, &bytes) {
+                    Ok((node, attr)) => s.found(dir.entry(), &bytes, node, attr.kind),
+                    Err(e) => Err(errno(&e)),
+                },
+            };
+            match found {
+                Ok(it) => reply.call((
+                    Retained::as_ptr(&it).cast_mut().cast(),
+                    Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                    null_mut(),
+                )),
+                Err(e) => fail(e),
+            }
+        }
+
+        #[unsafe(method(getAttributes:ofItem:replyHandler:))]
+        fn get_attributes(
+            &self,
+            _wanted: &FSItemGetAttributesRequest,
+            it: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut FSItemAttributes, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let Some(it) = item(it) else {
+                return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
+            };
+            match s.client.getattr(it.entry().node) {
+                Ok(a) => {
+                    let attrs = s.attributes(it.entry(), &a);
+                    reply.call((Retained::as_ptr(&attrs).cast_mut(), null_mut()));
+                }
+                Err(e) => reply.call((null_mut(), err_ptr(&errno(&e)))),
+            }
+        }
+
+        #[unsafe(method(setAttributes:onItem:replyHandler:))]
+        fn set_attributes(
+            &self,
+            req: &FSItemSetAttributesRequest,
+            it: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut FSItemAttributes, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Some(it) = item(it) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let mut set = SetAttr::default();
+            let mut used = 0;
+            let mut take = |a: FSItemAttribute| {
+                let valid = req.isValid(a);
+                if valid {
+                    used |= a.0;
+                }
+                valid
+            };
+            if take(FSItemAttribute::Mode) {
+                set.perm = Some(req.mode() & mode::ALLPERMS);
+            }
+            let (uid, gid) = (take(FSItemAttribute::UID), take(FSItemAttribute::GID));
+            if uid || gid {
+                let (u, g) = s.owners.to_guest(req.uid(), req.gid());
+                set.uid = uid.then_some(u);
+                set.gid = gid.then_some(g);
+            }
+            if take(FSItemAttribute::Size) {
+                set.size = Some(req.size());
+            }
+            if take(FSItemAttribute::AccessTime) {
+                set.atime = Some(TimeSet::At(time(req.accessTime())));
+            }
+            if take(FSItemAttribute::ModifyTime) {
+                set.mtime = Some(TimeSet::At(time(req.modifyTime())));
+            }
+            // Flags and the other times have no Linux counterpart; leaving
+            // them unconsumed tells FSKit so.
+            req.setConsumedAttributes(FSItemAttribute(used));
+            match s.client.setattr(it.entry().node, set) {
+                Ok(a) => {
+                    let attrs = s.attributes(it.entry(), &a);
+                    reply.call((Retained::as_ptr(&attrs).cast_mut(), null_mut()));
+                }
+                Err(e) => fail(errno(&e)),
+            }
+        }
+
+        #[unsafe(method(enumerateDirectory:startingAtCookie:verifier:providingAttributes:usingPacker:replyHandler:))]
+        fn enumerate(
+            &self,
+            dir: &FSItem,
+            cookie: FSDirectoryCookie,
+            _verifier: FSDirectoryVerifier,
+            wanted: Option<&FSItemGetAttributesRequest>,
+            packer: &FSDirectoryEntryPacker,
+            reply: &DynBlock<dyn Fn(FSDirectoryVerifier, *mut NSError)>,
+        ) {
+            // Server cookies stay valid across changes (the server
+            // seekdirs statelessly), so one verifier serves forever.
+            const VERIFIER: FSDirectoryVerifier = 1;
+            let s = self.ivars();
+            let Some(dir) = item(dir) else {
+                return reply.call((VERIFIER, err_ptr(&posix_error(libc::EINVAL))));
+            };
+            let with_attrs = wanted.is_some();
+            let dir_id = s
+                .client
+                .getattr(dir.entry().node)
+                .map_or(ROOT_FILE_ID, |a| s.file_id(dir.entry(), &a));
+            if !with_attrs {
+                for (c, name) in [(0u64, &b"."[..]), (1, &b".."[..])] {
+                    if cookie <= c {
+                        let id = if c == 0 {
+                            dir_id
+                        } else {
+                            s.parent_id(dir.entry())
+                        };
+                        if !packer.packEntry(
+                            &FSFileName::from_bytes(name),
+                            FSItemType::Directory,
+                            FSItemID(id),
+                            c + 1,
+                            None,
+                        ) {
+                            return reply.call((VERIFIER, null_mut()));
+                        }
+                    }
+                }
+            }
+            let mut server = cookie.saturating_sub(COOKIE_BASE);
+            loop {
+                let (page, eof) = match s.client.readdir(dir.entry().node, server, PAGE) {
+                    Ok(p) => p,
+                    Err(e) => return reply.call((VERIFIER, err_ptr(&errno(&e)))),
+                };
+                for e in &page {
+                    let Some(next) = e.cookie.checked_add(COOKIE_BASE) else {
+                        return reply.call((VERIFIER, err_ptr(&posix_error(libc::EOVERFLOW))));
+                    };
+                    let (kind, _) = kind(e.attr.kind);
+                    let id = s.ids.id(e.attr.dev, e.attr.ino);
+                    let attrs = with_attrs.then(|| {
+                        let a = s.entry_attributes(&e.attr);
+                        a.setFileID(FSItemID(id));
+                        a.setParentID(FSItemID(dir_id));
+                        a
+                    });
+                    if !packer.packEntry(
+                        &FSFileName::from_bytes(&e.name),
+                        kind,
+                        FSItemID(id),
+                        next,
+                        attrs.as_deref(),
+                    ) {
+                        return reply.call((VERIFIER, null_mut()));
+                    }
+                    server = e.cookie;
+                }
+                if eof || page.is_empty() {
+                    return reply.call((VERIFIER, null_mut()));
+                }
+            }
+        }
+
+        #[unsafe(method(readSymbolicLink:replyHandler:))]
+        fn read_symbolic_link(
+            &self,
+            it: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let Some(it) = item(it) else {
+                return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
+            };
+            match s.client.readlink_raw(it.entry().node) {
+                Ok(raw) => {
+                    let dir = it.entry().dir_components();
+                    let dir: Vec<&[u8]> = dir.iter().map(Vec::as_slice).collect();
+                    let shown = symlink::present(s.options.symlinks, &s.shares, &dir, &raw);
+                    reply.call((
+                        Retained::as_ptr(&FSFileName::from_bytes(&shown)).cast_mut(),
+                        null_mut(),
+                    ));
+                }
+                Err(e) => reply.call((null_mut(), err_ptr(&errno(&e)))),
+            }
+        }
+
+        #[unsafe(method(createItemNamed:type:inDirectory:attributes:replyHandler:))]
+        fn create_item(
+            &self,
+            name: &FSFileName,
+            kind: FSItemType,
+            dir: &FSItem,
+            attrs: &FSItemSetAttributesRequest,
+            reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let Some(dir) = item(dir) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let bytes = name.to_bytes();
+            let perm = if attrs.isValid(FSItemAttribute::Mode) {
+                attrs.mode() & mode::ALLPERMS
+            } else {
+                mode::NEW_FILE_MODE
+            };
+            let made = match kind {
+                FSItemType::File => s
+                    .client
+                    .create(
+                        dir.entry().node,
+                        &bytes,
+                        perm,
+                        true,
+                        OpenFlags {
+                            read: true,
+                            write: true,
+                            ..OpenFlags::default()
+                        },
+                    )
+                    .map(|(node, attr, fh)| {
+                        let _ = s.client.release(fh);
+                        (node, attr)
+                    }),
+                FSItemType::Directory => s.client.mkdir(dir.entry().node, &bytes, perm),
+                _ => return fail(posix_error(libc::ENOTSUP)),
+            };
+            match made
+                .map_err(|e| errno(&e))
+                .and_then(|(node, attr)| s.found(dir.entry(), &bytes, node, attr.kind))
+            {
+                Ok(it) => reply.call((
+                    Retained::as_ptr(&it).cast_mut().cast(),
+                    Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                    null_mut(),
+                )),
+                Err(e) => fail(e),
+            }
+        }
+
+        #[unsafe(method(createSymbolicLinkNamed:inDirectory:attributes:linkContents:replyHandler:))]
+        fn create_symbolic_link(
+            &self,
+            name: &FSFileName,
+            dir: &FSItem,
+            _attrs: &FSItemSetAttributesRequest,
+            contents: &FSFileName,
+            reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let Some(dir) = item(dir) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let bytes = name.to_bytes();
+            // The host user's own text, stored verbatim; reading it back
+            // goes through the mount's symlink mode like any other link.
+            match s
+                .client
+                .symlink(dir.entry().node, &bytes, &contents.to_bytes())
+                .map_err(|e| errno(&e))
+                .and_then(|(node, _)| s.found(dir.entry(), &bytes, node, FileKind::Symlink))
+            {
+                Ok(it) => reply.call((
+                    Retained::as_ptr(&it).cast_mut().cast(),
+                    Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                    null_mut(),
+                )),
+                Err(e) => fail(e),
+            }
+        }
+
+        #[unsafe(method(createLinkToItem:named:inDirectory:replyHandler:))]
+        fn create_link(
+            &self,
+            it: &FSItem,
+            name: &FSFileName,
+            dir: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let (Some(it), Some(dir)) = (item(it), item(dir)) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let bytes = name.to_bytes();
+            match s.client.link(it.entry().node, dir.entry().node, &bytes) {
+                // The server counted a lookup for the new name; give it back
+                // — FSKit keeps using the item it already has.
+                Ok((node, _)) => {
+                    let _ = s.client.forget(node, 1);
+                    reply.call((
+                        Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                        null_mut(),
+                    ));
+                }
+                Err(e) => fail(errno(&e)),
+            }
+        }
+
+        #[unsafe(method(renameItem:inDirectory:named:toNewName:inDirectory:overItem:replyHandler:))]
+        fn rename(
+            &self,
+            it: &FSItem,
+            from_dir: &FSItem,
+            from: &FSFileName,
+            to: &FSFileName,
+            to_dir: &FSItem,
+            _over: Option<&FSItem>,
+            reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let (Some(it), Some(from_dir), Some(to_dir)) = (item(it), item(from_dir), item(to_dir))
+            else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let (from, to) = (from.to_bytes(), to.to_bytes());
+            if let Err(e) =
+                s.client
+                    .rename(from_dir.entry().node, &from, to_dir.entry().node, &to, 0)
+            {
+                return fail(errno(&e));
+            }
+            s.tree.removed(to_dir.entry(), &to);
+            match s.tree.renamed(it.entry(), to_dir.entry(), &to) {
+                Ok(()) => reply.call((
+                    Retained::as_ptr(&FSFileName::from_bytes(&to)).cast_mut(),
+                    null_mut(),
+                )),
+                Err(_) => fail(posix_error(libc::EIO)),
+            }
+        }
+
+        #[unsafe(method(removeItem:named:fromDirectory:replyHandler:))]
+        fn remove(&self, it: &FSItem, name: &FSFileName, dir: &FSItem, reply: &Reply0) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((err_ptr(&e),));
+            let (Some(it), Some(dir)) = (item(it), item(dir)) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let bytes = name.to_bytes();
+            let done = if it.entry().kind == FileKind::Dir {
+                s.client.rmdir(dir.entry().node, &bytes)
+            } else {
+                s.client.unlink(dir.entry().node, &bytes)
+            };
+            match done {
+                Ok(()) => {
+                    s.tree.removed(dir.entry(), &bytes);
+                    reply.call((null_mut(),));
+                }
+                Err(e) => fail(errno(&e)),
+            }
+        }
+    }
+
+    unsafe impl FSVolumeOpenCloseOperations for Volume {
+        #[unsafe(method(openItem:withModes:replyHandler:))]
+        fn open_item(&self, it: &FSItem, modes: FSVolumeOpenModes, reply: &Reply0) {
+            let s = self.ivars();
+            let Some(it) = item(it) else {
+                return reply.call((err_ptr(&posix_error(libc::EINVAL)),));
+            };
+            let write = modes.0 & FSVolumeOpenModes::Write.0 != 0;
+            if write && let Err(e) = s.read_only() {
+                return reply.call((err_ptr(&e),));
+            }
+            if it.entry().kind != FileKind::File {
+                return reply.call((null_mut(),));
+            }
+            match s.handle(it, write) {
+                Ok(_) => reply.call((null_mut(),)),
+                Err(e) => reply.call((err_ptr(&errno(&e)),)),
+            }
+        }
+
+        #[unsafe(method(closeItem:keepingModes:replyHandler:))]
+        fn close_item(&self, it: &FSItem, keep: FSVolumeOpenModes, reply: &Reply0) {
+            if let Some(it) = item(it)
+                && keep.0 == 0
+            {
+                let open =
+                    std::mem::take(&mut *it.ivars().open.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some(fh) = open.fh {
+                    let _ = self.ivars().client.release(fh);
+                }
+            }
+            reply.call((null_mut(),));
+        }
+    }
+
+    unsafe impl FSVolumeReadWriteOperations for Volume {
+        #[unsafe(method(readFromFile:offset:length:intoBuffer:replyHandler:))]
+        fn read(
+            &self,
+            it: &FSItem,
+            offset: libc::off_t,
+            length: usize,
+            buffer: &FSMutableFileDataBuffer,
+            reply: &DynBlock<dyn Fn(usize, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let Some(it) = item(it) else {
+                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+            };
+            let (Ok(offset), cap) = (u64::try_from(offset), length.min(buffer.length())) else {
+                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+            };
+            let fh = match s.handle(it, false) {
+                Ok(fh) => fh,
+                Err(e) => return reply.call((0, err_ptr(&errno(&e)))),
+            };
+            let dst = buffer.mutableBytes().cast::<u8>();
+            let mut done = 0usize;
+            while done < cap {
+                let want = (cap - done).min(MAX_IO as usize) as u32;
+                match s.client.read(fh, offset + done as u64, want) {
+                    Ok(d) if d.is_empty() => break,
+                    Ok(d) => {
+                        let n = d.len().min(cap - done);
+                        // SAFETY: FSKit's buffer holds `buffer.length()`
+                        // bytes and `done + n <= cap` stays within it.
+                        unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), dst.add(done), n) };
+                        done += n;
+                    }
+                    Err(e) if done == 0 => return reply.call((0, err_ptr(&errno(&e)))),
+                    Err(_) => break,
+                }
+            }
+            reply.call((done, null_mut()));
+        }
+
+        #[unsafe(method(writeContents:toFile:atOffset:replyHandler:))]
+        fn write(
+            &self,
+            contents: &NSData,
+            it: &FSItem,
+            offset: libc::off_t,
+            reply: &DynBlock<dyn Fn(usize, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let Some(it) = item(it) else {
+                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+            };
+            if let Err(e) = s.read_only() {
+                return reply.call((0, err_ptr(&e)));
+            }
+            let Ok(offset) = u64::try_from(offset) else {
+                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+            };
+            let fh = match s.handle(it, true) {
+                Ok(fh) => fh,
+                Err(e) => return reply.call((0, err_ptr(&errno(&e)))),
+            };
+            let data = contents.to_vec();
+            let mut done = 0usize;
+            for chunk in data.chunks(MAX_IO as usize) {
+                match s.client.write(fh, offset + done as u64, chunk) {
+                    Ok(n) => {
+                        done += n as usize;
+                        if (n as usize) < chunk.len() {
+                            break;
+                        }
+                    }
+                    Err(e) if done == 0 => return reply.call((0, err_ptr(&errno(&e)))),
+                    Err(_) => break,
+                }
+            }
+            reply.call((done, null_mut()));
+        }
+    }
+
+    unsafe impl FSVolumeXattrOperations for Volume {
+        #[unsafe(method(xattrOperationsInhibited))]
+        fn xattr_operations_inhibited(&self) -> bool {
+            !self.ivars().xattrs()
+        }
+
+        #[unsafe(method(setXattrOperationsInhibited:))]
+        fn set_xattr_operations_inhibited(&self, _inhibited: bool) {}
+
+        #[unsafe(method(getXattrNamed:ofItem:replyHandler:))]
+        fn get_xattr(
+            &self,
+            name: &FSFileName,
+            it: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut NSData, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Some(it) = item(it) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            let Some(guest) = s
+                .xattrs()
+                .then(|| xattr_to_guest(s.options.xattrs, &name.to_bytes()))
+                .flatten()
+            else {
+                return fail(posix_error(libc::ENOTSUP));
+            };
+            match s.client.getxattr(it.entry().node, &guest) {
+                Ok(v) => reply.call((
+                    Retained::as_ptr(&NSData::with_bytes(&v)).cast_mut(),
+                    null_mut(),
+                )),
+                Err(e) => fail(errno(&e)),
+            }
+        }
+
+        #[unsafe(method(setXattrNamed:toData:onItem:policy:replyHandler:))]
+        fn set_xattr(
+            &self,
+            name: &FSFileName,
+            value: Option<&NSData>,
+            it: &FSItem,
+            policy: FSSetXattrPolicy,
+            reply: &Reply0,
+        ) {
+            let s = self.ivars();
+            let fail = |e: Retained<NSError>| reply.call((err_ptr(&e),));
+            let Some(it) = item(it) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            if let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            let Some(guest) = s
+                .xattrs()
+                .then(|| xattr_to_guest(s.options.xattrs, &name.to_bytes()))
+                .flatten()
+            else {
+                return fail(posix_error(libc::ENOTSUP));
+            };
+            let node = it.entry().node;
+            let done = match (policy, value) {
+                (FSSetXattrPolicy::Delete, _) => s.client.removexattr(node, &guest),
+                (_, None) => return fail(posix_error(libc::EINVAL)),
+                (p, Some(v)) => s
+                    .client
+                    .setxattr(node, &guest, &v.to_vec(), p.0.min(2) as u32),
+            };
+            match done {
+                Ok(()) => reply.call((null_mut(),)),
+                Err(e) => fail(errno(&e)),
+            }
+        }
+
+        #[unsafe(method(listXattrsOfItem:replyHandler:))]
+        fn list_xattrs(
+            &self,
+            it: &FSItem,
+            reply: &DynBlock<dyn Fn(*mut NSArray<FSFileName>, *mut NSError)>,
+        ) {
+            let s = self.ivars();
+            let Some(it) = item(it) else {
+                return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
+            };
+            let names = if s.xattrs() {
+                match s.client.listxattr(it.entry().node) {
+                    Ok(n) => n,
+                    Err(e) => return reply.call((null_mut(), err_ptr(&errno(&e)))),
+                }
+            } else {
+                Vec::new()
+            };
+            let shown: Vec<Retained<FSFileName>> = names
+                .iter()
+                .filter_map(|n| xattr_to_host(s.options.xattrs, n))
+                .map(|n| FSFileName::from_bytes(&n))
+                .collect();
+            let array = NSArray::from_retained_slice(&shown);
+            reply.call((Retained::as_ptr(&array).cast_mut(), null_mut()));
+        }
+    }
+);
+
+impl Volume {
+    /// A volume over an authenticated session.
+    pub fn new(
+        client: Client,
+        options: Options,
+        shares: Vec<Share>,
+        owners: OwnerMap,
+        name: &str,
+    ) -> Retained<Volume> {
+        let root = client.root_attr().clone();
+        let state = State {
+            ids: FileIds::new(root.dev, root.ino),
+            tree: Tree::new(FileKind::Dir, Item::new),
+            client,
+            options,
+            shares,
+            owners,
+        };
+        let id = FSVolumeIdentifier::initWithUUID(FSVolumeIdentifier::alloc(), &NSUUID::new());
+        let this = Volume::alloc().set_ivars(state);
+        unsafe {
+            msg_send![super(this), initWithVolumeID: &*id, volumeName: &*FSFileName::from_bytes(name.as_bytes())]
+        }
+    }
+}

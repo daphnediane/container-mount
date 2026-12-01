@@ -3,12 +3,20 @@
 - **Issue:** [#7]
 - **Milestone:** `1.0`
 
-The original motivation (`\\wsl$`-style mounts in Finder). The client
-library gets a C ABI so a sandboxed `FSUnaryFileSystem` module gets
-the same validation as the CLI; an agent brokers the connect/launch
-and passes the authenticated fd over XPC. Phased plan and the
-host-side app live in container-distro's [host-file-access]; the C
-ABI + inotify event ops land here first.
+The original motivation (`\\wsl$`-style mounts in Finder). Design:
+[fskit.md]. A pure-Rust module on `objc2` (our own FSKit declarations,
+no Swift and no C ABI) links the validating client directly; the
+unsandboxed `ContainerMount fskit agent` brokers the connect/launch
+and passes the dialed fd and token over XPC. Mount options choose the
+symlink mode (`guarded`, `shares`, `native`), owners, xattrs, and
+read-only.
+
+Status: phases 0-1 are written and unit-tested (options, symlink modes,
+item tree, file ids, bindings and protocol conformance, agent,
+`scripts/build-fskit.sh`), and a development-signed module mounts an
+alpine container end to end (lookup, readdir, getattr, read). Next: the rest of the
+phase 1 checks (symlink modes, `rdonly`, options), then the remaining
+phases in [fskit.md].
 
 [#7]: https://github.com/daphnediane/container-mount/issues/7
-[host-file-access]: https://github.com/daphnediane/container-distro/blob/main/docs/design/host-file-access.md
+[fskit.md]: ../../../design/fskit.md

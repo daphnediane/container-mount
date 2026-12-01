@@ -70,7 +70,10 @@ mkdir -p "$SCRATCH"
 cleanup() {
     [ "$KEEP" = 1 ] || rm -rf "$SCRATCH"
     case "$ENGINE" in
-        container) "$ENGINE" delete "$NAME" >/dev/null 2>&1 || true ;;
+        # -f: the server is still running at exit, and a plain delete
+        # refuses a running container (silently, here) — it then idles
+        # out and lingers stopped.
+        container) "$ENGINE" delete -f "$NAME" >/dev/null 2>&1 || true ;;
         *) "$ENGINE" rm -f "$NAME" >/dev/null 2>&1 || true ;;
     esac
 }

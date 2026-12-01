@@ -17,6 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use container_mount::client::{Client, Error, Resolved};
+use container_mount::mode;
 use container_mount::proto::{
     Attr, CAP_SEEK, Errno, FileKind, MAX_IO, NodeId, OpenFlags, ROOT, SeekWhence, SetAttr, VERSION,
 };
@@ -124,7 +125,11 @@ fn mode_string(a: &Attr) -> String {
         FileKind::Socket => 's',
     };
     let mut s = String::from(kind);
-    for (i, special, ch) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+    for (i, special, ch) in [
+        (6, mode::S_ISUID, 's'),
+        (3, mode::S_ISGID, 's'),
+        (0, mode::S_ISVTX, 't'),
+    ] {
         let bits = (a.perm >> i) & 7;
         s.push(if bits & 4 != 0 { 'r' } else { '-' });
         s.push(if bits & 2 != 0 { 'w' } else { '-' });
@@ -520,10 +525,10 @@ fn pump_write(c: &Client, fh: u64, input: &mut impl Read) -> Result<()> {
 pub(crate) fn put(c: &Client, src: &Path, path: &str) -> Result<()> {
     let stdin = src.as_os_str() == "-";
     let (file, perm) = if stdin {
-        (None, 0o644)
+        (None, mode::NEW_FILE_MODE)
     } else {
         let f = File::open(src).with_context(|| format!("failed to open {}", src.display()))?;
-        let perm = f.metadata()?.permissions().mode() & 0o777;
+        let perm = f.metadata()?.permissions().mode() & mode::ACCESSPERMS;
         (Some(f), perm)
     };
     // `cp` semantics: into an existing directory, keep the source name.
@@ -631,6 +636,7 @@ mod tests {
     fn attr(kind: FileKind, perm: u32) -> Attr {
         Attr {
             ino: 1,
+            dev: 1,
             kind,
             perm,
             nlink: 1,

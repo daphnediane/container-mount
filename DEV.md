@@ -30,6 +30,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings
 cargo test --workspace
+cargo clippy --features fskit --all-targets -- -D warnings   # FSKit front end
+cargo test --features fskit
 tests/e2e.sh     # if an OCI engine is available
 scripts/release-gate.sh   # all of the above + audit + deny
 ```
@@ -54,6 +56,44 @@ host binary:
 
 Asserts: `check`, `ls`, `stat`, `get`, `put`, symlink confinement,
 and bad-token rejection.
+
+## The FSKit app
+
+The mount front end ([docs/design/fskit.md](docs/design/fskit.md)) is
+behind the `fskit` cargo feature (macOS only; it pulls in `objc2`,
+`block2`, and `objc2-foundation`). `cargo test --features fskit`
+registers the module's classes, which checks every FSKit protocol
+method and its type encoding against the framework's own.
+
+```bash
+scripts/build-fskit.sh --debug             # target/fskit/ContainerMount.app
+scripts/build-fskit.sh --debug --install   # ~/Applications + launchd agent + pluginkit
+~/Applications/ContainerMount.app/Contents/MacOS/ContainerMount fskit status
+mount -F -t containermount -o symlinks=guarded container-mount://TARGET ~/mnt/TARGET
+umount ~/mnt/TARGET
+~/Applications/ContainerMount.app/Contents/MacOS/ContainerMount fskit uninstall
+```
+
+Signing needs a provisioning profile for the App ID
+`io.github.daphnediane.container-mount.fskit` with the **FSKit Module**
+capability (developer portal → Certificates, IDs & Profiles). Prefer a
+**Developer ID** profile (Profiles → Distribution → Developer ID, with
+the Developer ID Application certificate): it isn't tied to registered
+Macs and is the one releases use. A macOS App Development profile
+works too, on the Macs it lists. Put the profile in
+`~/Library/Developer/Xcode/UserData/Provisioning Profiles/`; the script
+picks the newest usable one there, Developer ID first, and signs with
+its certificate (or pass `--profile PATH`). Nothing here notarizes;
+notarization only matters to Gatekeeper on downloaded copies.
+`--adhoc` skips the profile and only checks that the bundle builds and
+signs: System Settings won't keep an unprovisioned module enabled.
+
+`--install` registers a launchd agent
+(`~/Library/LaunchAgents/io.github.daphnediane.container-mount.agent.plist`)
+and the module; enable the module once under System Settings → General
+→ Login Items & Extensions → File System Extensions. The module logs to
+the unified log (`log stream --predicate 'eventMessage CONTAINS
+"container-mount:"'`).
 
 ## Dev-mode overrides
 
@@ -89,8 +129,9 @@ unsigned ones `-unsigned`. `scripts/build-pkg-signed.sh` wraps it
 with the maintainer's Developer ID identities (and optional
 `GPG_KEY_ID`) from the gitignored `packaging/signing.local.conf`;
 signed builds also emit a detached code signature for the tarball
-(`*.tar.gz.sig`) plus a GPG `.asc`. `scripts/upload-release-artifacts.sh
-vX.Y.Z` verifies them and swaps the CI-built unsigned assets on the
+(`*.tar.gz.sig`) plus a GPG `.asc`; `--no-notarize` signs everything
+but skips the notary round trip, for testing. `scripts/upload-release-artifacts.sh
+vX.Y.Z` verifies them (and refuses a pkg without a stapled ticket) and swaps the CI-built unsigned assets on the
 draft release — see [docs/design/packaging.md] and
 [docs/design/release.md].
 

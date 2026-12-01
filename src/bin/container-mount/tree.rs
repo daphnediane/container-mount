@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use container_mount::client::Client;
+use container_mount::mode;
 use container_mount::proto::{Attr, FileKind, NodeId, ROOT};
 
 use crate::fscli;
@@ -142,7 +143,7 @@ pub(crate) fn copy_in(c: &Client, src: &Path, dest: &str) -> Result<()> {
         c,
         slot.parent,
         &slot.name,
-        meta.permissions().mode() & 0o777,
+        meta.permissions().mode() & mode::ACCESSPERMS,
     )?;
     walk_in(c, src, dir, 1, &mut skipped)?;
     skipped.report();
@@ -162,7 +163,7 @@ fn walk_in(c: &Client, src: &Path, dir: NodeId, depth: usize, skipped: &mut Skip
         let name = e.file_name();
         let meta = fs::symlink_metadata(&path)?;
         let ft = meta.file_type();
-        let perm = meta.permissions().mode() & 0o777;
+        let perm = meta.permissions().mode() & mode::ACCESSPERMS;
         if ft.is_dir() {
             let child = guest_dir(c, dir, name.as_bytes(), perm)?;
             walk_in(c, &path, child, depth + 1, skipped)?;
@@ -209,14 +210,20 @@ fn host_dir(path: &Path) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("can't create {}", path.display())),
     }
     // Writable while we fill it; the guest's mode lands afterwards.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(mode::PRIVATE_DIRECTORY_MODE),
+    )?;
     Ok(())
 }
 
 /// The guest directory's permission bits, minus setuid/setgid/sticky.
 fn finish_dir(path: &Path, attr: &Attr) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(attr.perm & 0o777))
-        .with_context(|| format!("can't set the mode of {}", path.display()))
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(attr.perm & mode::ACCESSPERMS),
+    )
+    .with_context(|| format!("can't set the mode of {}", path.display()))
 }
 
 /// `rel` holds the names from the copied tree's root down to `dir`.
@@ -248,11 +255,11 @@ fn walk_out(
                     .write(true)
                     .create(true)
                     .truncate(true)
-                    .mode(attr.perm & 0o777)
+                    .mode(attr.perm & mode::ACCESSPERMS)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&path)
                     .with_context(|| format!("can't write {}", path.display()))?;
-                f.set_permissions(fs::Permissions::from_mode(attr.perm & 0o777))?;
+                f.set_permissions(fs::Permissions::from_mode(attr.perm & mode::ACCESSPERMS))?;
                 fscli::download(c, node, &attr, f)
                     .with_context(|| format!("can't copy to {}", path.display()))?;
             }
@@ -311,7 +318,7 @@ pub(crate) fn copy_within(c: &Client, src: &str, dest: &str) -> Result<()> {
         bail!("can't copy {src} into itself");
     }
     let mut skipped = Skipped::default();
-    let to = guest_dir(c, slot.parent, &slot.name, r.attr.perm & 0o7777)?;
+    let to = guest_dir(c, slot.parent, &slot.name, r.attr.perm & mode::ALLPERMS)?;
     walk_within(c, r.node, to, 1, &mut skipped)?;
     skipped.report();
     Ok(())
@@ -332,7 +339,7 @@ fn walk_within(
         let shown = String::from_utf8_lossy(&e.name).into_owned();
         match attr.kind {
             FileKind::Dir => {
-                let child = guest_dir(c, to, &e.name, attr.perm & 0o7777)?;
+                let child = guest_dir(c, to, &e.name, attr.perm & mode::ALLPERMS)?;
                 walk_within(c, node, child, depth + 1, skipped)?;
             }
             FileKind::File => {

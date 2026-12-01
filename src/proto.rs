@@ -26,6 +26,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::mode;
+
 /// Protocol major version; peers reject any other. 0 for every 0.x
 /// release — the wire can still change, and [`WIRE`] tells builds apart;
 /// 1 is reserved for the 1.0.0 contract.
@@ -207,14 +209,14 @@ impl FileKind {
     /// agree on these), or `None` for an unknown type.
     #[must_use]
     pub fn from_mode(mode: u32) -> Option<FileKind> {
-        Some(match mode & 0o170000 {
-            0o100000 => FileKind::File,
-            0o040000 => FileKind::Dir,
-            0o120000 => FileKind::Symlink,
-            0o020000 => FileKind::Char,
-            0o060000 => FileKind::Block,
-            0o010000 => FileKind::Fifo,
-            0o140000 => FileKind::Socket,
+        Some(match mode & mode::S_IFMT {
+            mode::S_IFREG => FileKind::File,
+            mode::S_IFDIR => FileKind::Dir,
+            mode::S_IFLNK => FileKind::Symlink,
+            mode::S_IFCHR => FileKind::Char,
+            mode::S_IFBLK => FileKind::Block,
+            mode::S_IFIFO => FileKind::Fifo,
+            mode::S_IFSOCK => FileKind::Socket,
             _ => return None,
         })
     }
@@ -229,8 +231,11 @@ pub struct Time {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attr {
     pub ino: u64,
+    /// The guest device (`st_dev`). The served tree spans several guest
+    /// filesystems, so only `(dev, ino)` identifies a file.
+    pub dev: u64,
     pub kind: FileKind,
-    /// Permission bits only (`0o7777`); the type is in `kind`.
+    /// Permission bits only ([`mode::ALLPERMS`]); the type is in `kind`.
     pub perm: u32,
     pub nlink: u64,
     pub uid: u32,
@@ -696,8 +701,9 @@ mod tests {
     fn attr() -> Attr {
         Attr {
             ino: 42,
+            dev: 7,
             kind: FileKind::Dir,
-            perm: 0o755,
+            perm: mode::EXECUTABLE_MODE,
             nlink: 2,
             uid: 501,
             gid: 20,
@@ -752,7 +758,7 @@ mod tests {
             op: Op::SetAttr {
                 node: 2,
                 set: SetAttr {
-                    perm: Some(0o644),
+                    perm: Some(mode::NEW_FILE_MODE),
                     mtime: Some(TimeSet::Now),
                     ..SetAttr::default()
                 },

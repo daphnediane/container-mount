@@ -1,6 +1,7 @@
 adduser
 binstall
 bitflags
+block2
 buildah
 buildkit
 byteorder
@@ -24,6 +25,7 @@ memchr
 mkfifo
 nologin
 nscd
+objc2
 openpgp
 osxfuse
 pemfile
