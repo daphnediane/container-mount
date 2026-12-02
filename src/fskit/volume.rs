@@ -18,7 +18,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::ptr::null_mut;
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use block2::DynBlock;
@@ -135,6 +135,7 @@ fn item(obj: &FSItem) -> Option<&Item> {
 pub struct State {
     pending: Mutex<Pending>,
     live: OnceLock<Live>,
+    eject: Arc<AtomicBool>,
 }
 
 pub struct Pending {
@@ -310,7 +311,7 @@ impl State {
     /// mustn't strand dirty host pages.
     fn grant(&self, write: bool, watched: bool) -> FSKernelCacheCoherencyType {
         match self.live.get() {
-            Some(s) if watched && s.client.caps() & CAP_EVENTS != 0 => {
+            Some(s) if watched && !s.client.is_closed() && s.client.caps() & CAP_EVENTS != 0 => {
                 if write {
                     FSKernelCacheCoherencyType::WriteThrough
                 } else {
@@ -476,6 +477,10 @@ define_class!(
 
         #[unsafe(method(unmountWithReplyHandler:))]
         fn unmount(&self, reply: &DynBlock<dyn Fn()>) {
+            self.ivars().eject.store(false, Ordering::SeqCst);
+            if let Ok(s) = self.ivars().live() {
+                s.client.suppress_disconnect();
+            }
             reply.call(());
         }
 
@@ -537,6 +542,15 @@ define_class!(
                         .cast_mut(),
                         null_mut(),
                     ));
+                    if let Ok(s) = self.ivars().live() {
+                        let eject = Arc::clone(&self.ivars().eject);
+                        s.client.set_disconnect_handler(move || {
+                            if eject.swap(false, Ordering::SeqCst) {
+                                log("guest session lost; ejecting volume");
+                                std::process::exit(0);
+                            }
+                        });
+                    }
                 }
                 Err(e) => {
                     reply.call((null_mut(), err_ptr(&e)));
@@ -555,6 +569,7 @@ define_class!(
 
         #[unsafe(method(deactivateVolumeWithOptions:replyHandler:))]
         fn deactivate(&self, _options: FSDeactivateOptions, reply: &Reply0) {
+            self.close();
             reply.call((null_mut(),));
         }
 
@@ -1522,11 +1537,19 @@ impl Volume {
         let state = State {
             pending: Mutex::new(Pending { target, options }),
             live: OnceLock::new(),
+            eject: Arc::new(AtomicBool::new(true)),
         };
         let id = FSVolumeIdentifier::initWithUUID(FSVolumeIdentifier::alloc(), &NSUUID::new());
         let this = Volume::alloc().set_ivars(state);
         unsafe {
             msg_send![super(this), initWithVolumeID: &*id, volumeName: &*FSFileName::from_bytes(name.as_bytes())]
+        }
+    }
+
+    pub fn close(&self) {
+        self.ivars().eject.store(false, Ordering::SeqCst);
+        if let Ok(s) = self.ivars().live() {
+            s.client.close();
         }
     }
 

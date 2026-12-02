@@ -127,6 +127,26 @@ type Waiter = mpsc::Sender<std::result::Result<Reply, Errno>>;
 struct Pending {
     waiters: HashMap<u64, Waiter>,
     closed: bool,
+    disconnect_handler: Option<Box<dyn FnOnce() + Send>>,
+    disconnect_notified: bool,
+    disconnect_suppressed: bool,
+}
+
+impl Pending {
+    fn close(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.closed = true;
+        self.waiters.clear();
+        self.take_disconnect_handler()
+    }
+
+    fn take_disconnect_handler(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        if !self.closed || self.disconnect_notified || self.disconnect_suppressed {
+            return None;
+        }
+        let handler = self.disconnect_handler.take()?;
+        self.disconnect_notified = true;
+        Some(handler)
+    }
 }
 
 /// A path resolved from the guest root.
@@ -141,7 +161,7 @@ pub struct Resolved {
 /// An authenticated container-mount session. Thread-safe: requests from any
 /// thread are pipelined over the one connection.
 /// A [`Client::set_event_handler`] callback.
-type EventHandler = Box<dyn Fn(&Event) + Send>;
+type EventHandler = Arc<dyn Fn(&Event) + Send + Sync>;
 
 pub struct Client {
     stream: Stream,
@@ -215,18 +235,20 @@ impl Client {
                         }
                     }
                     ServerMsg::Event(ev) => {
-                        if let Ok(e) = e.lock()
-                            && let Some(h) = e.as_ref()
-                        {
-                            h(&ev);
+                        let handler = e.lock().ok().and_then(|e| e.clone());
+                        if let Some(handler) = handler {
+                            handler(&ev);
                         }
                     }
                 }
             }
-            if let Ok(mut p) = p.lock() {
-                p.closed = true;
-                p.waiters.clear();
+            let handler = p.lock().ok().and_then(|mut p| p.close());
+            let _ = reader.shutdown();
+            if let Some(handler) = handler {
+                handler();
             }
+            let handler = e.lock().ok().and_then(|mut e| e.take());
+            drop(handler);
         });
         Ok(Client {
             writer: Mutex::new(stream.try_clone()?),
@@ -242,10 +264,52 @@ impl Client {
     /// `f` gets every server-pushed [`Event`] (a session with
     /// `CAP_EVENTS`). Runs on the reply-reader thread — cheap work
     /// only, or replies wait.
-    pub fn set_event_handler(&self, f: impl Fn(&Event) + Send + 'static) {
-        if let Ok(mut e) = self.events.lock() {
-            *e = Some(Box::new(f));
+    pub fn set_event_handler(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.closed
+            && let Ok(mut e) = self.events.lock()
+        {
+            *e = Some(Arc::new(f));
         }
+    }
+
+    pub fn set_disconnect_handler(&self, f: impl FnOnce() + Send + 'static) {
+        let handler = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.disconnect_notified || pending.disconnect_suppressed {
+                return;
+            }
+            pending.disconnect_handler = Some(Box::new(f));
+            pending.take_disconnect_handler()
+        };
+        if let Some(handler) = handler {
+            handler();
+        }
+    }
+
+    pub fn suppress_disconnect(&self) {
+        let handler = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.disconnect_suppressed = true;
+            pending.disconnect_handler.take()
+        };
+        drop(handler);
+    }
+
+    pub fn close(&self) {
+        self.suppress_disconnect();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close();
+        let _ = self.stream.shutdown();
+        let handler = self.events.lock().ok().and_then(|mut e| e.take());
+        drop(handler);
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.pending.lock().map_or(true, |p| p.closed)
     }
 
     #[must_use]
@@ -289,7 +353,11 @@ impl Client {
             .map_err(|_| Error::Closed)
             .and_then(|mut w| write_frame(&mut *w, &Request { id, op }).map_err(Error::Io));
         if let Err(e) = sent {
-            self.forget_waiter(id);
+            let handler = self.pending.lock().ok().and_then(|mut p| p.close());
+            let _ = self.stream.shutdown();
+            if let Some(handler) = handler {
+                handler();
+            }
             return Err(e);
         }
         match rx.recv_timeout(CALL_TIMEOUT) {
@@ -774,7 +842,7 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         // Ends the reader thread; the server releases this session's nodes.
-        let _ = self.stream.shutdown();
+        self.close();
     }
 }
 
@@ -840,7 +908,17 @@ mod tests {
     }
 
     fn fake_server_wire(token: [u8; 32], magic: [u8; 15], wire: [u8; 8], prove: bool) -> Stream {
+        fake_server_controlled(token, magic, wire, prove).0
+    }
+
+    fn fake_server_controlled(
+        token: [u8; 32],
+        magic: [u8; 15],
+        wire: [u8; 8],
+        prove: bool,
+    ) -> (Stream, UnixStream) {
         let (client, mut server) = UnixStream::pair().unwrap();
+        let control = server.try_clone().unwrap();
         thread::spawn(move || {
             let nonce = random32().unwrap();
             write_frame(
@@ -919,11 +997,159 @@ mod tests {
                 .unwrap();
             }
         });
-        Stream::Unix(client)
+        (Stream::Unix(client), control)
     }
 
     fn client() -> Client {
         Client::handshake(fake_server(TOKEN, MAGIC, true), &TOKEN).unwrap()
+    }
+
+    #[test]
+    fn test_disconnect_notifies_once_outside_pending_lock() {
+        let c = client();
+        let pending = Arc::clone(&c.pending);
+        let (tx, rx) = mpsc::channel();
+        c.set_disconnect_handler(move || {
+            assert!(pending.try_lock().unwrap().closed);
+            tx.send(()).unwrap();
+        });
+        c.stream.shutdown().unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            c.call(Op::GetAttr { node: ROOT }),
+            Err(Error::Closed)
+        ));
+        c.set_disconnect_handler(|| panic!("disconnect already delivered"));
+    }
+
+    #[test]
+    fn test_peer_disconnect_races_with_handler_registration() {
+        for _ in 0..32 {
+            let (stream, peer) = fake_server_controlled(TOKEN, MAGIC, WIRE, true);
+            let c = Client::handshake(stream, &TOKEN).unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| c.set_disconnect_handler(move || tx.send(()).unwrap()));
+                scope.spawn(|| peer.shutdown(std::net::Shutdown::Both).unwrap());
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            c.set_disconnect_handler(|| panic!("duplicate notification"));
+            assert!(c.is_closed());
+        }
+    }
+
+    #[test]
+    fn test_disconnect_before_registration_is_delivered() {
+        let c = client();
+        assert!(c.pending.lock().unwrap().close().is_none());
+        let (tx, rx) = mpsc::channel();
+        c.set_disconnect_handler(move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn test_frame_read_error_notifies_disconnect() {
+        let (stream, mut peer) = fake_server_controlled(TOKEN, MAGIC, WIRE, true);
+        let c = Client::handshake(stream, &TOKEN).unwrap();
+        let (tx, rx) = mpsc::channel();
+        c.set_disconnect_handler(move || tx.send(()).unwrap());
+        std::io::Write::write_all(&mut peer, &u32::MAX.to_le_bytes()).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(c.is_closed());
+    }
+
+    #[test]
+    fn test_suppression_keeps_session_usable_until_close() {
+        let c = client();
+        let (tx, rx) = mpsc::channel();
+        c.set_disconnect_handler(move || tx.send(()).unwrap());
+        c.suppress_disconnect();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(!c.is_closed());
+        assert!(c.lookup(ROOT, b"etc").is_ok());
+        c.close();
+        c.set_disconnect_handler(|| panic!("normal teardown must not eject"));
+    }
+
+    #[test]
+    fn test_disconnect_drops_pending_calls() {
+        let c = client();
+        let (tx, rx) = mpsc::channel();
+        c.pending.lock().unwrap().waiters.insert(123, tx);
+        let (closed_tx, closed_rx) = mpsc::channel();
+        c.set_disconnect_handler(move || closed_tx.send(()).unwrap());
+        c.stream.shutdown().unwrap();
+        closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn test_event_handler_can_close_client_without_deadlock() {
+        let (stream, mut peer) = fake_server_controlled(TOKEN, MAGIC, WIRE, true);
+        let c = Arc::new(Client::handshake(stream, &TOKEN).unwrap());
+        let weak = Arc::downgrade(&c);
+        let (tx, rx) = mpsc::channel();
+        c.set_event_handler(move |_| {
+            weak.upgrade().unwrap().close();
+            tx.send(()).unwrap();
+        });
+        write_frame(
+            &mut peer,
+            &ServerMsg::Event(Event::Invalidate {
+                node: ROOT,
+                what: Invalidate::Gone,
+            }),
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(c.is_closed());
+        assert!(c.events.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_normal_close_and_drop_suppress_disconnect() {
+        for close in [false, true] {
+            let c = client();
+            let (tx, rx) = mpsc::channel();
+            c.set_disconnect_handler(move || tx.send(()).unwrap());
+            if close {
+                c.close();
+                c.set_disconnect_handler(|| panic!("intentional close"));
+                assert!(matches!(
+                    c.call(Op::GetAttr { node: ROOT }),
+                    Err(Error::Closed)
+                ));
+            }
+            drop(c);
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_write_failure_closes_session_and_notifies() {
+        let (stream, _peer) = fake_server_controlled(TOKEN, MAGIC, WIRE, true);
+        let c = Client::handshake(stream, &TOKEN).unwrap();
+        let (tx, rx) = mpsc::channel();
+        c.set_disconnect_handler(move || tx.send(()).unwrap());
+        let Stream::Unix(stream) = &c.stream else {
+            unreachable!()
+        };
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(c.call(Op::GetAttr { node: ROOT }).is_err());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            c.call(Op::GetAttr { node: ROOT }),
+            Err(Error::Closed)
+        ));
     }
 
     fn path(r: &Resolved) -> String {

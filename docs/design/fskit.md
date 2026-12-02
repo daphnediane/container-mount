@@ -87,6 +87,30 @@ container at all).
    volume. From then on the agent is out of the data path; the server
    exits when the volume unmounts and its one session ends.
 
+### Session loss
+
+The default policy is eject: after activation, terminal session loss
+(EOF, a frame-read error, or a failed request write) makes the serving
+module log the loss and exit. This applies equally to a container
+stop/restart and a guest-server crash; the socket cannot distinguish
+the cause, and a fresh server cannot reuse the old session's handles,
+node ids, or watches. Request timeouts alone do not end the session;
+sleep, VM pause, and a silent stall are not proof of disconnection.
+
+The client delivers disconnect once, even if it happens before the
+handler is registered, after failing pending calls and outside client
+locks. Normal unmount suppresses eject; deactivation/unload closes the
+session and releases the event handler. Closed sessions grant no new
+read-cache/write-through coherency. Eject relies on FSKit tearing down
+the mount and its existing caches/access when the serving module exits.
+This was verified on macOS 27.2.1 / FSKit v3 for guest-server crash and container
+stop with warmed file/directory caches: the mount disappeared and an
+existing file descriptor returned `EIO`. A second mount remained usable,
+and a fresh mount after container restart worked at the same mount point.
+Normal unmount also ended its guest session. There is no reconnect,
+automatic write replay, or in-place rebind.
+Optional recovery policies and their mount option are deferred in #32.
+
 ### The module
 
 `ContainerMount.appex`, bundle id

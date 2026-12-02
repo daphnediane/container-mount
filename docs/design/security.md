@@ -150,7 +150,14 @@ it:
    different guest filesystems never pose as hard links; `rdonly`
    refused in the module before any request goes out; and unknown mount
    options failing the mount rather than being ignored
-   ([fskit.md](fskit.md)).
+   ([fskit.md](fskit.md)). Terminal session loss makes the serving module
+   exit rather than retain a mount with no cache-invalidation channel.
+   On macOS 27.2.1 / FSKit v3, guest-server crash and container stop removed
+   the mount and made an existing cached-file descriptor fail with `EIO`.
+   A guest can end its own session (and therefore its mount), but cannot
+   select a host process to terminate or trigger a reconnect/write replay.
+   Silent stalls and request timeouts do not trigger eject, so this is
+   not bounded liveness detection or a guest-durability guarantee.
 
 <!-- cspell:ignore UPBK2H6LZM -->
 

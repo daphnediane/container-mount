@@ -56,6 +56,16 @@ and audited against the commit log.
 
 ### Changed
 
+- **Default eject on FSKit session loss (#32):** the serving module now
+  exits when its guest connection ends or fails, rather than leaving
+  requests failing on a mounted volume. Normal unmount suppresses this
+  exit, and closed sessions receive no new cache grants. Request
+  timeouts alone do not eject; reconnect and rebind remain deferred.
+  Verified on macOS 27.2.1 / FSKit v3: guest-server crash and container
+  stop remove the mount, existing cached-file descriptors fail with
+  `EIO`, another mount stays usable, and a fresh mount after container
+  restart works at the same mount point.
+
 - The protocol's attributes carry the guest device (`dev`), so a mount
   can tell files on different guest filesystems apart. A wire change:
   0.1.0 servers and clients refuse 0.2.0 ones, as with any release.

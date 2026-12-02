@@ -96,7 +96,10 @@ define_class!(
         #[unsafe(method(unloadResource:options:replyHandler:))]
         fn unload(&self, _resource: &FSResource, _options: &FSTaskOptions, reply: &DynBlock<dyn Fn(*mut NSError)>) {
             // Dropping the volume drops its session; the server exits.
-            self.ivars().volume.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let volume = self.ivars().volume.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(volume) = volume {
+                volume.close();
+            }
             reply.call((null_mut(),));
         }
 
