@@ -365,16 +365,25 @@ subset ourselves with `extern_class!`/`extern_protocol!` keeps the
 dependency set to `objc2`, `block2`, and `objc2-foundation`, all from
 the same project. Those are pre-1.0 but the de facto runtime bindings,
 pinned to their minor (semver-major) versions in `Cargo.toml`. The
-module starts on the macOS 26 `Operations` protocols (casita's module
-runs on them), and the macOS 27 `Handler` and cache protocols come with
-inotify invalidation ([#8]).
+module adopts the macOS 27 `Handler` protocols only
+(`FSVolumeHandler`, `FSVolumeXattrHandler`,
+`FSVolumeOpenCloseHandler`, `FSVolumeReadWriteHandler`): `container`
+is only partially featured on macOS 26 anyway, so the appex builds and
+declares `LSMinimumSystemVersion`/`MACOSX_DEPLOYMENT_TARGET` 27.0
+while the `container-mount` plugin binary stays at 26.0 ([#27]). The
+`FSVolumeDataCacheHandler` cache protocols come with inotify
+invalidation ([#8]).
 
-**macOS 27 dropped `FSVolumeOperations` from FSKit's image.** It is the
-deprecated predecessor of `FSVolumeHandler`, and *verified*:
-`objc_getProtocol` finds every other protocol the volume adopts, but not
-that one. objc2 then silently skips the conformance. So
-`sys::ensure_volume_operations` registers it at run time when it's
-missing, with the SDK's method list and encodings. Two unit tests guard
+**macOS 27 dropped `FSVolumeOperations` from FSKit's image** — the
+deprecated predecessor of `FSVolumeHandler`; the module once
+re-registered it at run time, and the Handler port makes that
+unnecessary. The Handler surface differs in two ways: every callback
+except read/write takes an `FSContext` (the caller's ids — unused
+today), and replies carry `FSVolumeHandlerResult` subclasses with the
+post-operation attributes FSKit wants up front (`FSLookupItemResult`,
+`FSRenameItemResult`, …), which costs a `Getattr` or two per mutating
+call where the old API asked for none. `FSFreeSpace` is left `nil`,
+letting FSKit fall back to `volumeStatistics`. Two unit tests guard
 the bindings: registering the classes runs objc2's debug checks (every
 method under a protocol is that protocol's own, and every required one
 is present), and every implemented method's type encoding is compared
@@ -468,16 +477,19 @@ To land in [security.md](security.md) with the code:
 | 2     | writes: create, mkdir, rename, remove, setattr, links, xattrs ([#29]) | Finder copy in and out, `git clone` inside |
 | 3     | `attach`/`detach`/`list` ([#20])                              | `container mount web ~/mnt`                |
 | 4     | Developer ID signing, `.pkg` payload, notices, team pin ([#30], [#31]) | release gate with the app in the payload   |
-| later | macOS 27 handlers ([#27]), cache invalidation ([#8]), reconnect ([#32]) | guest edits show without remount           |
+| later | cache invalidation ([#8]), reconnect ([#32])                    | guest edits show without remount           |
 
 ## Open questions
 
 Answered by the first mount (alpine, macOS 27, development-signed
-module): macOS 27 still dispatches lookup, readdir, getattr, and read
-to a volume that adopts only the deprecated `FSVolumeOperations`
-(re-registered by us); the dialed vsock fd works inside the module's
-sandbox; and the kernel flags reach the kernel (`nosuid,nodev,noowners`
-by default, `-o owners` honored).
+module): the dialed vsock fd works inside the module's sandbox, and
+the kernel flags reach the kernel (`nosuid,nodev,noowners` by
+default, `-o owners` honored). A caution found during the #29 write
+checks: FSKit sometimes hands callbacks `FSItem` objects it
+synthesized itself rather than our `Item` subclass (seen on
+`getAttributes` during a rename), so `item()` walks the isa chain —
+`downcast_ref` panics on them, and a panic inside an ObjC method is
+an abort that takes the mount down.
 
 Answered by the first rebuild (2026-12-01): enabling the module does
 **not** persist — replacing the app drops both its pluginkit

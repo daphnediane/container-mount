@@ -17,13 +17,10 @@
 
 use std::ffi::{c_char, c_int, c_long, c_void};
 
-use block2::DynBlock;
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyObject, AnyProtocol, NSObject, NSObjectProtocol, ProtocolBuilder};
-use objc2::{
-    AnyThread, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send, sel,
-};
+use objc2::runtime::{NSObject, NSObjectProtocol};
+use objc2::{AnyThread, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send};
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSInteger, NSString, NSUInteger, NSURL, NSUUID,
 };
@@ -354,84 +351,31 @@ extern_protocol!(
     pub unsafe trait FSVolumeCommonOperations {}
 );
 
+// The macOS 27 (FSKIT_API_AVAILABILITY_V3) operation surface: each
+// callback takes an `FSContext` (except read/write) and replies with a
+// `FSVolumeHandlerResult` subclass, not bare out-parameters. All are
+// present in FSKit's image on macOS 27, so nothing is registered by
+// hand — unlike the deprecated `FSVolumeOperations`, which macOS 27
+// dropped entirely.
+// Declared flat: the runtime protocol still incorporates
+// `FSVolumeCommonOperations`/`FSVolumePathConfOperations`, but an
+// `unsafe impl` bound would make define_class demand those protocols'
+// required methods in a second impl block — they live in the
+// `FSVolumeHandler` one.
 extern_protocol!(
-    pub unsafe trait FSVolumeOperations:
-        NSObjectProtocol + FSVolumeCommonOperations + FSVolumePathConfOperations
-    {
-    }
-);
-
-/// Register `FSVolumeOperations` if FSKit didn't. On macOS 27 it's the
-/// deprecated predecessor of `FSVolumeHandler` and FSKit's own image no
-/// longer carries it (*verified*: `objc_getProtocol` finds every other
-/// protocol we adopt, not this one), so without this `define_class!`
-/// would silently skip the conformance. The method list and encodings
-/// are the SDK's (`protocol_copyMethodDescriptionList` on a binary that
-/// references it). Call before the volume class is first used.
-pub fn ensure_volume_operations() {
-    if AnyProtocol::get(c"FSVolumeOperations").is_some() {
-        return;
-    }
-    let Some(mut b) = ProtocolBuilder::new(c"FSVolumeOperations") else {
-        return; // registered concurrently
-    };
-    for parent in [
-        c"NSObject",
-        c"FSVolumeCommonOperations",
-        c"FSVolumePathConfOperations",
-    ] {
-        if let Some(p) = AnyProtocol::get(parent) {
-            b.add_protocol(p);
-        }
-    }
-    type O = *mut AnyObject;
-    type B = &'static DynBlock<dyn Fn()>;
-    b.add_method_description::<(O, B), ()>(sel!(activateWithOptions:replyHandler:), true);
-    b.add_method_description::<(NSInteger, B), ()>(sel!(deactivateWithOptions:replyHandler:), true);
-    b.add_method_description::<(O, O, B), ()>(
-        sel!(lookupItemNamed:inDirectory:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, NSInteger, O, O, B), ()>(
-        sel!(createItemNamed:type:inDirectory:attributes:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, O, O, O, B), ()>(
-        sel!(createSymbolicLinkNamed:inDirectory:attributes:linkContents:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, O, O, B), ()>(
-        sel!(createLinkToItem:named:inDirectory:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, O, O, O, O, O, B), ()>(
-        sel!(renameItem:inDirectory:named:toNewName:inDirectory:overItem:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, O, O, B), ()>(
-        sel!(removeItem:named:fromDirectory:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, O, B), ()>(sel!(getAttributes:ofItem:replyHandler:), true);
-    b.add_method_description::<(O, O, B), ()>(sel!(setAttributes:onItem:replyHandler:), true);
-    b.add_method_description::<(O, u64, u64, O, O, B), ()>(
-        sel!(enumerateDirectory:startingAtCookie:verifier:providingAttributes:usingPacker:replyHandler:),
-        true,
-    );
-    b.add_method_description::<(O, B), ()>(sel!(readSymbolicLink:replyHandler:), true);
-    b.register();
-}
-
-extern_protocol!(
-    pub unsafe trait FSVolumeOpenCloseOperations: NSObjectProtocol {}
+    pub unsafe trait FSVolumeHandler: NSObjectProtocol {}
 );
 
 extern_protocol!(
-    pub unsafe trait FSVolumeReadWriteOperations: NSObjectProtocol {}
+    pub unsafe trait FSVolumeOpenCloseHandler: NSObjectProtocol {}
 );
 
 extern_protocol!(
-    pub unsafe trait FSVolumeXattrOperations: NSObjectProtocol {}
+    pub unsafe trait FSVolumeReadWriteHandler: NSObjectProtocol {}
+);
+
+extern_protocol!(
+    pub unsafe trait FSVolumeXattrHandler: NSObjectProtocol {}
 );
 
 extern_class!(
@@ -630,5 +574,299 @@ impl FSMutableFileDataBuffer {
         pub fn length(&self) -> NSUInteger;
         #[unsafe(method(mutableBytes))]
         pub fn mutableBytes(&self) -> *mut c_void;
+    );
+}
+
+// --- macOS 27 handler API ---------------------------------------------------
+
+// Who asked for an operation (uid/gid context, unused today).
+extern_class!(
+    #[unsafe(super(NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSContext;
+);
+
+extern_class!(
+    #[unsafe(super(NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSFreeSpace;
+);
+
+extern_class!(
+    #[unsafe(super(NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSVolumeHandlerResult;
+);
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSActivateResult;
+);
+
+impl FSActivateResult {
+    extern_methods!(
+        #[unsafe(method(initWithRootItem:))]
+        pub fn initWithRootItem(this: Allocated<Self>, item: &FSItem) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSLookupItemResult;
+);
+
+impl FSLookupItemResult {
+    extern_methods!(
+        #[unsafe(method(initWithFoundItem:itemName:itemAttributes:))]
+        pub fn initWithFoundItem_itemName_itemAttributes(
+            this: Allocated<Self>,
+            item: &FSItem,
+            name: &FSFileName,
+            attributes: &FSItemAttributes,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSCreateItemResult;
+);
+
+impl FSCreateItemResult {
+    extern_methods!(
+        #[unsafe(method(initWithNewItem:newItemName:newItemAttributes:directoryAttributes:freeSpace:))]
+        pub fn initWithNewItem_newItemName_newItemAttributes_directoryAttributes_freeSpace(
+            this: Allocated<Self>,
+            item: &FSItem,
+            name: &FSFileName,
+            item_attributes: &FSItemAttributes,
+            dir_attributes: &FSItemAttributes,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSCreateItemResult, FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSCreateSymlinkResult;
+);
+
+impl FSCreateSymlinkResult {
+    extern_methods!(
+        #[unsafe(method(initWithNewItem:newItemName:newItemAttributes:directoryAttributes:freeSpace:))]
+        pub fn initWithNewItem_newItemName_newItemAttributes_directoryAttributes_freeSpace(
+            this: Allocated<Self>,
+            item: &FSItem,
+            name: &FSFileName,
+            item_attributes: &FSItemAttributes,
+            dir_attributes: &FSItemAttributes,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSCreateLinkResult;
+);
+
+impl FSCreateLinkResult {
+    extern_methods!(
+        #[unsafe(method(initWithLinkName:linkAttributes:directoryAttributes:freeSpace:))]
+        pub fn initWithLinkName_linkAttributes_directoryAttributes_freeSpace(
+            this: Allocated<Self>,
+            name: &FSFileName,
+            link_attributes: &FSItemAttributes,
+            dir_attributes: &FSItemAttributes,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSRenameItemResult;
+);
+
+impl FSRenameItemResult {
+    extern_methods!(
+        #[unsafe(method(initWithNewName:renamedItemAttributes:sourceDirectoryAttributes:destinationDirectoryAttributes:overItemAttributes:freeSpace:))]
+        pub fn initWithNewName_renamedItemAttributes_sourceDirectoryAttributes_destinationDirectoryAttributes_overItemAttributes_freeSpace(
+            this: Allocated<Self>,
+            name: &FSFileName,
+            renamed: &FSItemAttributes,
+            source_dir: &FSItemAttributes,
+            dest_dir: &FSItemAttributes,
+            over_item: Option<&FSItemAttributes>,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSRemoveItemResult;
+);
+
+impl FSRemoveItemResult {
+    extern_methods!(
+        #[unsafe(method(initWithItemAttributes:directoryAttributes:freeSpace:))]
+        pub fn initWithItemAttributes_directoryAttributes_freeSpace(
+            this: Allocated<Self>,
+            item_attributes: &FSItemAttributes,
+            dir_attributes: &FSItemAttributes,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSGetAttributesResult;
+);
+
+impl FSGetAttributesResult {
+    extern_methods!(
+        #[unsafe(method(initWithAttributes:))]
+        pub fn initWithAttributes(
+            this: Allocated<Self>,
+            attributes: &FSItemAttributes,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSSetAttributesResult;
+);
+
+impl FSSetAttributesResult {
+    extern_methods!(
+        #[unsafe(method(initWithAttributes:freeSpace:))]
+        pub fn initWithAttributes_freeSpace(
+            this: Allocated<Self>,
+            attributes: &FSItemAttributes,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSEnumerateDirectoryResult;
+);
+
+impl FSEnumerateDirectoryResult {
+    extern_methods!(
+        #[unsafe(method(initWithVerifier:))]
+        pub fn initWithVerifier(this: Allocated<Self>, verifier: FSDirectoryVerifier)
+        -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSReadSymlinkResult;
+);
+
+impl FSReadSymlinkResult {
+    extern_methods!(
+        #[unsafe(method(initWithContents:symlinkAttributes:))]
+        pub fn initWithContents_symlinkAttributes(
+            this: Allocated<Self>,
+            contents: &FSFileName,
+            attributes: &FSItemAttributes,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSGetXattrResult;
+);
+
+impl FSGetXattrResult {
+    extern_methods!(
+        #[unsafe(method(initWithXattrValue:))]
+        pub fn initWithXattrValue(this: Allocated<Self>, value: &NSData) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSSetXattrResult;
+);
+
+impl FSSetXattrResult {
+    extern_methods!(
+        #[unsafe(method(initWithFreeSpace:))]
+        pub fn initWithFreeSpace(
+            this: Allocated<Self>,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSListXattrsResult;
+);
+
+impl FSListXattrsResult {
+    extern_methods!(
+        #[unsafe(method(initWithXattrNames:))]
+        pub fn initWithXattrNames(
+            this: Allocated<Self>,
+            names: &NSArray<FSFileName>,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSReadFileResult;
+);
+
+impl FSReadFileResult {
+    extern_methods!(
+        #[unsafe(method(initWithBytesRead:itemAttributes:))]
+        pub fn initWithBytesRead_itemAttributes(
+            this: Allocated<Self>,
+            bytes: usize,
+            attributes: &FSItemAttributes,
+        ) -> Retained<Self>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSWriteFileResult;
+);
+
+impl FSWriteFileResult {
+    extern_methods!(
+        #[unsafe(method(initWithBytesWritten:itemAttributes:freeSpace:))]
+        pub fn initWithBytesWritten_itemAttributes_freeSpace(
+            this: Allocated<Self>,
+            bytes: usize,
+            attributes: &FSItemAttributes,
+            free_space: Option<&FSFreeSpace>,
+        ) -> Retained<Self>;
     );
 }

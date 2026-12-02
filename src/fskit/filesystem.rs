@@ -149,7 +149,6 @@ impl FileSystem {
 /// The extension's `main`: register the principal class, then hand the
 /// process to Foundation's extension runtime.
 pub fn run() -> ! {
-    ensure_volume_operations();
     let _ = FileSystem::class();
     let args: Vec<std::ffi::CString> = std::env::args_os()
         .filter_map(|a| std::ffi::CString::new(a.into_encoded_bytes()).ok())
@@ -173,7 +172,6 @@ mod tests {
     /// own, and every required one must be there.
     #[test]
     fn test_classes_register_and_conform_to_the_fskit_protocols() {
-        crate::fskit::sys::ensure_volume_operations();
         let conforms = |class: &AnyClass, name: &str| {
             let p = AnyProtocol::get(&std::ffi::CString::new(name).unwrap())
                 .unwrap_or_else(|| panic!("FSKit protocol {name} not loaded"));
@@ -185,12 +183,12 @@ mod tests {
         };
         conforms(FileSystem::class(), "FSUnaryFileSystemOperations");
         for p in [
-            "FSVolumeOperations",
+            "FSVolumeHandler",
             "FSVolumeCommonOperations",
             "FSVolumePathConfOperations",
-            "FSVolumeOpenCloseOperations",
-            "FSVolumeReadWriteOperations",
-            "FSVolumeXattrOperations",
+            "FSVolumeOpenCloseHandler",
+            "FSVolumeReadWriteHandler",
+            "FSVolumeXattrHandler",
         ] {
             conforms(Volume::class(), p);
         }
@@ -204,7 +202,6 @@ mod tests {
     /// have FSKit's type encoding (offsets aside), or a call is UB.
     #[test]
     fn test_method_encodings_match_the_fskit_protocols() {
-        crate::fskit::sys::ensure_volume_operations();
         let strip = |t: &str| {
             t.chars()
                 .filter(|c| !c.is_ascii_digit())
@@ -244,12 +241,12 @@ mod tests {
         };
         check(FileSystem::class(), "FSUnaryFileSystemOperations");
         for p in [
-            "FSVolumeOperations",
+            "FSVolumeHandler",
             "FSVolumeCommonOperations",
             "FSVolumePathConfOperations",
-            "FSVolumeOpenCloseOperations",
-            "FSVolumeReadWriteOperations",
-            "FSVolumeXattrOperations",
+            "FSVolumeOpenCloseHandler",
+            "FSVolumeReadWriteHandler",
+            "FSVolumeXattrHandler",
         ] {
             check(Volume::class(), p);
         }

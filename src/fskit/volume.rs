@@ -219,6 +219,15 @@ impl Live {
         out
     }
 
+    /// Fresh attributes for `entry` — a getattr round trip, for the
+    /// result objects macOS 27 wants post-op attributes in.
+    fn attrs_of(
+        &self,
+        entry: &Arc<Entry>,
+    ) -> Result<Retained<FSItemAttributes>, ClientError> {
+        self.client.getattr(entry.node).map(|a| self.attributes(entry, &a))
+    }
+
     /// Record a server answer in the tree and return its item.
     fn found(
         &self,
@@ -405,7 +414,7 @@ define_class!(
         }
     }
 
-    unsafe impl FSVolumeCommonOperations for Volume {
+    unsafe impl FSVolumeHandler for Volume {
         #[unsafe(method_id(supportedVolumeCapabilities))]
         fn supported_volume_capabilities(&self) -> Retained<FSVolumeSupportedCapabilities> {
             let c = FSVolumeSupportedCapabilities::new();
@@ -474,17 +483,22 @@ define_class!(
             }
             reply.call((null_mut(),));
         }
-    }
 
-    unsafe impl FSVolumeOperations for Volume {
-        #[unsafe(method(activateWithOptions:replyHandler:))]
+        #[unsafe(method(activateVolumeWithOptions:replyHandler:))]
         fn activate(
             &self,
             options: &FSTaskOptions,
-            reply: &DynBlock<dyn Fn(*mut FSItem, *mut NSError)>,
+            reply: &DynBlock<dyn Fn(*mut FSActivateResult, *mut NSError)>,
         ) {
             match self.ivars().activate(options) {
-                Ok(it) => reply.call((Retained::as_ptr(&it).cast_mut().cast(), null_mut())),
+                Ok(it) => reply.call((
+                    Retained::as_ptr(&FSActivateResult::initWithRootItem(
+                        FSActivateResult::alloc(),
+                        &it,
+                    ))
+                    .cast_mut(),
+                    null_mut(),
+                )),
                 Err(e) => {
                     reply.call((null_mut(), err_ptr(&e)));
                     // A failed activate leaves the resource "busy" in
@@ -500,19 +514,20 @@ define_class!(
             }
         }
 
-        #[unsafe(method(deactivateWithOptions:replyHandler:))]
+        #[unsafe(method(deactivateVolumeWithOptions:replyHandler:))]
         fn deactivate(&self, _options: FSDeactivateOptions, reply: &Reply0) {
             reply.call((null_mut(),));
         }
 
-        #[unsafe(method(lookupItemNamed:inDirectory:replyHandler:))]
+        #[unsafe(method(lookupItemNamed:inDirectory:context:replyHandler:))]
         fn lookup(
             &self,
             name: &FSFileName,
             dir: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSLookupItemResult, *mut NSError)>,
         ) {
-            let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
                 return fail(posix_error(libc::EIO));
             };
@@ -521,7 +536,10 @@ define_class!(
             };
             let bytes = name.to_bytes();
             let found = match bytes.as_slice() {
-                b"." => Ok(dir.retain()),
+                b"." => s
+                    .attrs_of(dir.entry())
+                    .map_err(|e| errno(&e))
+                    .map(|a| (dir.retain(), a)),
                 // From the tree, never the server: `..` is where the kernel
                 // walked from, which is what symlink depth is counted against.
                 b".." => {
@@ -529,29 +547,50 @@ define_class!(
                         .entry()
                         .parent()
                         .unwrap_or_else(|| Arc::clone(s.tree.root()));
-                    s.tree.handle(&up).ok_or_else(|| posix_error(libc::ENOENT))
+                    match s
+                        .tree
+                        .handle(&up)
+                        .ok_or_else(|| posix_error(libc::ENOENT))
+                    {
+                        Ok(h) => s
+                            .attrs_of(&up)
+                            .map_err(|e| errno(&e))
+                            .map(|a| (h, a)),
+                        Err(e) => Err(e),
+                    }
                 }
                 _ => match s.client.lookup(dir.entry().node, &bytes) {
-                    Ok((node, attr)) => s.found(dir.entry(), &bytes, node, attr.kind),
+                    Ok((node, attr)) => s
+                        .found(dir.entry(), &bytes, node, attr.kind)
+                        .map(|it| {
+                            let a = s.attributes(it.entry(), &attr);
+                            (it, a)
+                        }),
                     Err(e) => Err(errno(&e)),
                 },
             };
             match found {
-                Ok(it) => reply.call((
-                    Retained::as_ptr(&it).cast_mut().cast(),
-                    Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                Ok((it, attrs)) => reply.call((
+                    Retained::as_ptr(&FSLookupItemResult::initWithFoundItem_itemName_itemAttributes(
+                        FSLookupItemResult::alloc(),
+                        &it,
+                        &FSFileName::from_bytes(&bytes),
+                        &attrs,
+                    ))
+                    .cast_mut(),
                     null_mut(),
                 )),
                 Err(e) => fail(e),
             }
         }
 
-        #[unsafe(method(getAttributes:ofItem:replyHandler:))]
+        #[unsafe(method(getAttributes:ofItem:context:replyHandler:))]
         fn get_attributes(
             &self,
             _wanted: &FSItemGetAttributesRequest,
             it: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut FSItemAttributes, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSGetAttributesResult, *mut NSError)>,
         ) {
             let Ok(s) = self.ivars().live() else {
                 return reply.call((null_mut(), err_ptr(&posix_error(libc::EIO))));
@@ -562,18 +601,26 @@ define_class!(
             match s.client.getattr(it.entry().node) {
                 Ok(a) => {
                     let attrs = s.attributes(it.entry(), &a);
-                    reply.call((Retained::as_ptr(&attrs).cast_mut(), null_mut()));
+                    reply.call((
+                        Retained::as_ptr(&FSGetAttributesResult::initWithAttributes(
+                            FSGetAttributesResult::alloc(),
+                            &attrs,
+                        ))
+                        .cast_mut(),
+                        null_mut(),
+                    ));
                 }
                 Err(e) => reply.call((null_mut(), err_ptr(&errno(&e)))),
             }
         }
 
-        #[unsafe(method(setAttributes:onItem:replyHandler:))]
+        #[unsafe(method(setAttributes:onItem:context:replyHandler:))]
         fn set_attributes(
             &self,
             req: &FSItemSetAttributesRequest,
             it: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut FSItemAttributes, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSSetAttributesResult, *mut NSError)>,
         ) {
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
@@ -618,13 +665,21 @@ define_class!(
             match s.client.setattr(it.entry().node, set) {
                 Ok(a) => {
                     let attrs = s.attributes(it.entry(), &a);
-                    reply.call((Retained::as_ptr(&attrs).cast_mut(), null_mut()));
+                    reply.call((
+                        Retained::as_ptr(&FSSetAttributesResult::initWithAttributes_freeSpace(
+                            FSSetAttributesResult::alloc(),
+                            &attrs,
+                            None,
+                        ))
+                        .cast_mut(),
+                        null_mut(),
+                    ));
                 }
                 Err(e) => fail(errno(&e)),
             }
         }
 
-        #[unsafe(method(enumerateDirectory:startingAtCookie:verifier:providingAttributes:usingPacker:replyHandler:))]
+        #[unsafe(method(enumerateDirectory:startingAtCookie:verifier:providingAttributes:usingPacker:context:replyHandler:))]
         fn enumerate(
             &self,
             dir: &FSItem,
@@ -632,16 +687,28 @@ define_class!(
             _verifier: FSDirectoryVerifier,
             wanted: Option<&FSItemGetAttributesRequest>,
             packer: &FSDirectoryEntryPacker,
-            reply: &DynBlock<dyn Fn(FSDirectoryVerifier, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSEnumerateDirectoryResult, *mut NSError)>,
         ) {
             // Server cookies stay valid across changes (the server
             // seekdirs statelessly), so one verifier serves forever.
             const VERIFIER: FSDirectoryVerifier = 1;
+            let done = |e: Option<Retained<NSError>>| {
+                reply.call((
+                    Retained::as_ptr(&FSEnumerateDirectoryResult::initWithVerifier(
+                        FSEnumerateDirectoryResult::alloc(),
+                        VERIFIER,
+                    ))
+                    .cast_mut(),
+                    e.map_or(null_mut(), |e| err_ptr(&e)),
+                ));
+            };
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
-                return reply.call((VERIFIER, err_ptr(&posix_error(libc::EIO))));
+                return fail(posix_error(libc::EIO));
             };
             let Some(dir) = item(dir) else {
-                return reply.call((VERIFIER, err_ptr(&posix_error(libc::EINVAL))));
+                return fail(posix_error(libc::EINVAL));
             };
             let with_attrs = wanted.is_some();
             let dir_id = s
@@ -663,7 +730,7 @@ define_class!(
                             c + 1,
                             None,
                         ) {
-                            return reply.call((VERIFIER, null_mut()));
+                            return done(None);
                         }
                     }
                 }
@@ -672,11 +739,11 @@ define_class!(
             loop {
                 let (page, eof) = match s.client.readdir(dir.entry().node, server, PAGE) {
                     Ok(p) => p,
-                    Err(e) => return reply.call((VERIFIER, err_ptr(&errno(&e)))),
+                    Err(e) => return fail(errno(&e)),
                 };
                 for e in &page {
                     let Some(next) = e.cookie.checked_add(COOKIE_BASE) else {
-                        return reply.call((VERIFIER, err_ptr(&posix_error(libc::EOVERFLOW))));
+                        return fail(posix_error(libc::EOVERFLOW));
                     };
                     let (kind, _) = kind(e.attr.kind);
                     let id = s.ids.id(e.attr.dev, e.attr.ino);
@@ -693,52 +760,63 @@ define_class!(
                         next,
                         attrs.as_deref(),
                     ) {
-                        return reply.call((VERIFIER, null_mut()));
+                        return done(None);
                     }
                     server = e.cookie;
                 }
                 if eof || page.is_empty() {
-                    return reply.call((VERIFIER, null_mut()));
+                    return done(None);
                 }
             }
         }
 
-        #[unsafe(method(readSymbolicLink:replyHandler:))]
+        #[unsafe(method(readSymbolicLink:context:replyHandler:))]
         fn read_symbolic_link(
             &self,
             it: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSReadSymlinkResult, *mut NSError)>,
         ) {
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
-                return reply.call((null_mut(), err_ptr(&posix_error(libc::EIO))));
+                return fail(posix_error(libc::EIO));
             };
             let Some(it) = item(it) else {
-                return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
+                return fail(posix_error(libc::EINVAL));
             };
             match s.client.readlink_raw(it.entry().node) {
                 Ok(raw) => {
                     let dir = it.entry().dir_components();
                     let dir: Vec<&[u8]> = dir.iter().map(Vec::as_slice).collect();
                     let shown = symlink::present(s.options.symlinks, &s.shares, &dir, &raw);
-                    reply.call((
-                        Retained::as_ptr(&FSFileName::from_bytes(&shown)).cast_mut(),
-                        null_mut(),
-                    ));
+                    match s.attrs_of(it.entry()).map_err(|e| errno(&e)) {
+                        Ok(attrs) => reply.call((
+                            Retained::as_ptr(&FSReadSymlinkResult::initWithContents_symlinkAttributes(
+                                FSReadSymlinkResult::alloc(),
+                                &FSFileName::from_bytes(&shown),
+                                &attrs,
+                            ))
+                            .cast_mut(),
+                            null_mut(),
+                        )),
+                        Err(e) => fail(e),
+                    }
                 }
-                Err(e) => reply.call((null_mut(), err_ptr(&errno(&e)))),
+                Err(e) => fail(errno(&e)),
             }
         }
 
-        #[unsafe(method(createItemNamed:type:inDirectory:attributes:replyHandler:))]
+        #[unsafe(method(createItemNamed:type:inDirectory:attributes:context:replyHandler:))]
         fn create_item(
             &self,
             name: &FSFileName,
             kind: FSItemType,
             dir: &FSItem,
             attrs: &FSItemSetAttributesRequest,
-            reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSCreateItemResult, *mut NSError)>,
         ) {
-            let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
                 return fail(posix_error(libc::EIO));
             };
@@ -775,29 +853,45 @@ define_class!(
                 FSItemType::Directory => s.client.mkdir(dir.entry().node, &bytes, perm),
                 _ => return fail(posix_error(libc::ENOTSUP)),
             };
-            match made
+            let made = made
                 .map_err(|e| errno(&e))
-                .and_then(|(node, attr)| s.found(dir.entry(), &bytes, node, attr.kind))
-            {
-                Ok(it) => reply.call((
-                    Retained::as_ptr(&it).cast_mut().cast(),
-                    Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                .and_then(|(node, attr)| {
+                    s.found(dir.entry(), &bytes, node, attr.kind)
+                        .and_then(|it| {
+                            let dir_attrs =
+                                s.attrs_of(dir.entry()).map_err(|e| errno(&e))?;
+                            let item_attrs = s.attributes(it.entry(), &attr);
+                            Ok((it, item_attrs, dir_attrs))
+                        })
+                });
+            match made {
+                Ok((it, item_attrs, dir_attrs)) => reply.call((
+                    Retained::as_ptr(&FSCreateItemResult::initWithNewItem_newItemName_newItemAttributes_directoryAttributes_freeSpace(
+                        FSCreateItemResult::alloc(),
+                        &it,
+                        &FSFileName::from_bytes(&bytes),
+                        &item_attrs,
+                        &dir_attrs,
+                        None,
+                    ))
+                    .cast_mut(),
                     null_mut(),
                 )),
                 Err(e) => fail(e),
             }
         }
 
-        #[unsafe(method(createSymbolicLinkNamed:inDirectory:attributes:linkContents:replyHandler:))]
+        #[unsafe(method(createSymbolicLinkNamed:inDirectory:attributes:linkContents:context:replyHandler:))]
         fn create_symbolic_link(
             &self,
             name: &FSFileName,
             dir: &FSItem,
             _attrs: &FSItemSetAttributesRequest,
             contents: &FSFileName,
-            reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSCreateSymlinkResult, *mut NSError)>,
         ) {
-            let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
                 return fail(posix_error(libc::EIO));
             };
@@ -810,28 +904,45 @@ define_class!(
             let bytes = name.to_bytes();
             // The host user's own text, stored verbatim; reading it back
             // goes through the mount's symlink mode like any other link.
-            match s
+            let made = s
                 .client
                 .symlink(dir.entry().node, &bytes, &contents.to_bytes())
                 .map_err(|e| errno(&e))
-                .and_then(|(node, _)| s.found(dir.entry(), &bytes, node, FileKind::Symlink))
-            {
-                Ok(it) => reply.call((
-                    Retained::as_ptr(&it).cast_mut().cast(),
-                    Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
+                .and_then(|(node, _)| {
+                    s.found(dir.entry(), &bytes, node, FileKind::Symlink)
+                        .and_then(|it| {
+                            let item_attrs =
+                                s.attrs_of(it.entry()).map_err(|e| errno(&e))?;
+                            let dir_attrs =
+                                s.attrs_of(dir.entry()).map_err(|e| errno(&e))?;
+                            Ok((it, item_attrs, dir_attrs))
+                        })
+                });
+            match made {
+                Ok((it, item_attrs, dir_attrs)) => reply.call((
+                    Retained::as_ptr(&FSCreateSymlinkResult::initWithNewItem_newItemName_newItemAttributes_directoryAttributes_freeSpace(
+                        FSCreateSymlinkResult::alloc(),
+                        &it,
+                        &FSFileName::from_bytes(&bytes),
+                        &item_attrs,
+                        &dir_attrs,
+                        None,
+                    ))
+                    .cast_mut(),
                     null_mut(),
                 )),
                 Err(e) => fail(e),
             }
         }
 
-        #[unsafe(method(createLinkToItem:named:inDirectory:replyHandler:))]
+        #[unsafe(method(createLinkToItem:named:inDirectory:context:replyHandler:))]
         fn create_link(
             &self,
             it: &FSItem,
             name: &FSFileName,
             dir: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSCreateLinkResult, *mut NSError)>,
         ) {
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
@@ -849,16 +960,30 @@ define_class!(
                 // — FSKit keeps using the item it already has.
                 Ok((node, _)) => {
                     let _ = s.client.forget(node, 1);
-                    reply.call((
-                        Retained::as_ptr(&FSFileName::from_bytes(&bytes)).cast_mut(),
-                        null_mut(),
-                    ));
+                    let made = s
+                        .attrs_of(it.entry())
+                        .and_then(|a| s.attrs_of(dir.entry()).map(|d| (a, d)))
+                        .map_err(|e| errno(&e));
+                    match made {
+                        Ok((link_attrs, dir_attrs)) => reply.call((
+                            Retained::as_ptr(&FSCreateLinkResult::initWithLinkName_linkAttributes_directoryAttributes_freeSpace(
+                                FSCreateLinkResult::alloc(),
+                                &FSFileName::from_bytes(&bytes),
+                                &link_attrs,
+                                &dir_attrs,
+                                None,
+                            ))
+                            .cast_mut(),
+                            null_mut(),
+                        )),
+                        Err(e) => fail(e),
+                    }
                 }
                 Err(e) => fail(errno(&e)),
             }
         }
 
-        #[unsafe(method(renameItem:inDirectory:named:toNewName:inDirectory:overItem:replyHandler:))]
+        #[unsafe(method(renameItem:inDirectory:named:toNewName:inDirectory:overItem:context:replyHandler:))]
         fn rename(
             &self,
             it: &FSItem,
@@ -867,7 +992,8 @@ define_class!(
             to: &FSFileName,
             to_dir: &FSItem,
             _over: Option<&FSItem>,
-            reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSRenameItemResult, *mut NSError)>,
         ) {
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
@@ -888,18 +1014,49 @@ define_class!(
                 return fail(errno(&e));
             }
             s.tree.removed(to_dir.entry(), &to);
-            match s.tree.renamed(it.entry(), to_dir.entry(), &to) {
-                Ok(()) => reply.call((
-                    Retained::as_ptr(&FSFileName::from_bytes(&to)).cast_mut(),
+            if let Err(_) = s.tree.renamed(it.entry(), to_dir.entry(), &to) {
+                return fail(posix_error(libc::EIO));
+            }
+            let attrs = s
+                .attrs_of(it.entry())
+                .and_then(|r| {
+                    s.attrs_of(from_dir.entry()).and_then(|f| {
+                        if Arc::ptr_eq(from_dir.entry(), to_dir.entry()) {
+                            Ok((r, f.clone(), f))
+                        } else {
+                            s.attrs_of(to_dir.entry()).map(|t| (r, f, t))
+                        }
+                    })
+                })
+                .map_err(|e| errno(&e));
+            match attrs {
+                Ok((renamed, src_dir, dst_dir)) => reply.call((
+                    Retained::as_ptr(&FSRenameItemResult::initWithNewName_renamedItemAttributes_sourceDirectoryAttributes_destinationDirectoryAttributes_overItemAttributes_freeSpace(
+                        FSRenameItemResult::alloc(),
+                        &FSFileName::from_bytes(&to),
+                        &renamed,
+                        &src_dir,
+                        &dst_dir,
+                        None,
+                        None,
+                    ))
+                    .cast_mut(),
                     null_mut(),
                 )),
-                Err(_) => fail(posix_error(libc::EIO)),
+                Err(e) => fail(e),
             }
         }
 
-        #[unsafe(method(removeItem:named:fromDirectory:replyHandler:))]
-        fn remove(&self, it: &FSItem, name: &FSFileName, dir: &FSItem, reply: &Reply0) {
-            let fail = |e: Retained<NSError>| reply.call((err_ptr(&e),));
+        #[unsafe(method(removeItem:named:fromDirectory:context:replyHandler:))]
+        fn remove(
+            &self,
+            it: &FSItem,
+            name: &FSFileName,
+            dir: &FSItem,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSRemoveItemResult, *mut NSError)>,
+        ) {
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
                 return fail(posix_error(libc::EIO));
             };
@@ -909,6 +1066,12 @@ define_class!(
             if let Err(e) = s.read_only() {
                 return fail(e);
             }
+            // The removed item's attributes go in the result, so they
+            // must be read before it goes away.
+            let item_attrs = match s.attrs_of(it.entry()) {
+                Ok(a) => a,
+                Err(e) => return fail(errno(&e)),
+            };
             let bytes = name.to_bytes();
             let done = if it.entry().kind == FileKind::Dir {
                 s.client.rmdir(dir.entry().node, &bytes)
@@ -918,16 +1081,34 @@ define_class!(
             match done {
                 Ok(()) => {
                     s.tree.removed(dir.entry(), &bytes);
-                    reply.call((null_mut(),));
+                    match s.attrs_of(dir.entry()) {
+                        Ok(dir_attrs) => reply.call((
+                            Retained::as_ptr(&FSRemoveItemResult::initWithItemAttributes_directoryAttributes_freeSpace(
+                                FSRemoveItemResult::alloc(),
+                                &item_attrs,
+                                &dir_attrs,
+                                None,
+                            ))
+                            .cast_mut(),
+                            null_mut(),
+                        )),
+                        Err(e) => fail(errno(&e)),
+                    }
                 }
                 Err(e) => fail(errno(&e)),
             }
         }
     }
 
-    unsafe impl FSVolumeOpenCloseOperations for Volume {
-        #[unsafe(method(openItem:withModes:replyHandler:))]
-        fn open_item(&self, it: &FSItem, modes: FSVolumeOpenModes, reply: &Reply0) {
+    unsafe impl FSVolumeOpenCloseHandler for Volume {
+        #[unsafe(method(openItem:withModes:context:replyHandler:))]
+        fn open_item(
+            &self,
+            it: &FSItem,
+            modes: FSVolumeOpenModes,
+            _context: &FSContext,
+            reply: &Reply0,
+        ) {
             let Ok(s) = self.ivars().live() else {
                 return reply.call((err_ptr(&posix_error(libc::EIO)),));
             };
@@ -947,8 +1128,14 @@ define_class!(
             }
         }
 
-        #[unsafe(method(closeItem:keepingModes:replyHandler:))]
-        fn close_item(&self, it: &FSItem, keep: FSVolumeOpenModes, reply: &Reply0) {
+        #[unsafe(method(closeItem:keepingModes:context:replyHandler:))]
+        fn close_item(
+            &self,
+            it: &FSItem,
+            keep: FSVolumeOpenModes,
+            _context: &FSContext,
+            reply: &Reply0,
+        ) {
             if let Some(it) = item(it)
                 && keep.0 == 0
             {
@@ -964,7 +1151,7 @@ define_class!(
         }
     }
 
-    unsafe impl FSVolumeReadWriteOperations for Volume {
+    unsafe impl FSVolumeReadWriteHandler for Volume {
         #[unsafe(method(readFromFile:offset:length:intoBuffer:replyHandler:))]
         fn read(
             &self,
@@ -972,20 +1159,21 @@ define_class!(
             offset: libc::off_t,
             length: usize,
             buffer: &FSMutableFileDataBuffer,
-            reply: &DynBlock<dyn Fn(usize, *mut NSError)>,
+            reply: &DynBlock<dyn Fn(*mut FSReadFileResult, *mut NSError)>,
         ) {
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
-                return reply.call((0, err_ptr(&posix_error(libc::EIO))));
+                return fail(posix_error(libc::EIO));
             };
             let Some(it) = item(it) else {
-                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+                return fail(posix_error(libc::EINVAL));
             };
             let (Ok(offset), cap) = (u64::try_from(offset), length.min(buffer.length())) else {
-                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+                return fail(posix_error(libc::EINVAL));
             };
             let fh = match s.handle(it, false) {
                 Ok(fh) => fh,
-                Err(e) => return reply.call((0, err_ptr(&errno(&e)))),
+                Err(e) => return fail(errno(&e)),
             };
             let dst = buffer.mutableBytes().cast::<u8>();
             let mut done = 0usize;
@@ -1000,11 +1188,22 @@ define_class!(
                         unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), dst.add(done), n) };
                         done += n;
                     }
-                    Err(e) if done == 0 => return reply.call((0, err_ptr(&errno(&e)))),
+                    Err(e) if done == 0 => return fail(errno(&e)),
                     Err(_) => break,
                 }
             }
-            reply.call((done, null_mut()));
+            match s.attrs_of(it.entry()) {
+                Ok(attrs) => reply.call((
+                    Retained::as_ptr(&FSReadFileResult::initWithBytesRead_itemAttributes(
+                        FSReadFileResult::alloc(),
+                        done,
+                        &attrs,
+                    ))
+                    .cast_mut(),
+                    null_mut(),
+                )),
+                Err(e) => fail(errno(&e)),
+            }
         }
 
         #[unsafe(method(writeContents:toFile:atOffset:replyHandler:))]
@@ -1013,23 +1212,24 @@ define_class!(
             contents: &NSData,
             it: &FSItem,
             offset: libc::off_t,
-            reply: &DynBlock<dyn Fn(usize, *mut NSError)>,
+            reply: &DynBlock<dyn Fn(*mut FSWriteFileResult, *mut NSError)>,
         ) {
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
-                return reply.call((0, err_ptr(&posix_error(libc::EIO))));
+                return fail(posix_error(libc::EIO));
             };
             let Some(it) = item(it) else {
-                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+                return fail(posix_error(libc::EINVAL));
             };
             if let Err(e) = s.read_only() {
-                return reply.call((0, err_ptr(&e)));
+                return fail(e);
             }
             let Ok(offset) = u64::try_from(offset) else {
-                return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
+                return fail(posix_error(libc::EINVAL));
             };
             let fh = match s.handle(it, true) {
                 Ok(fh) => fh,
-                Err(e) => return reply.call((0, err_ptr(&errno(&e)))),
+                Err(e) => return fail(errno(&e)),
             };
             let data = contents.to_vec();
             let mut done = 0usize;
@@ -1041,29 +1241,39 @@ define_class!(
                             break;
                         }
                     }
-                    Err(e) if done == 0 => return reply.call((0, err_ptr(&errno(&e)))),
+                    Err(e) if done == 0 => return fail(errno(&e)),
                     Err(_) => break,
                 }
             }
-            reply.call((done, null_mut()));
+            match s.attrs_of(it.entry()) {
+                Ok(attrs) => reply.call((
+                    Retained::as_ptr(&FSWriteFileResult::initWithBytesWritten_itemAttributes_freeSpace(
+                        FSWriteFileResult::alloc(),
+                        done,
+                        &attrs,
+                        None,
+                    ))
+                    .cast_mut(),
+                    null_mut(),
+                )),
+                Err(e) => fail(errno(&e)),
+            }
         }
     }
 
-    unsafe impl FSVolumeXattrOperations for Volume {
+    unsafe impl FSVolumeXattrHandler for Volume {
         #[unsafe(method(xattrOperationsInhibited))]
         fn xattr_operations_inhibited(&self) -> bool {
             self.ivars().live().map(|l| !l.xattrs()).unwrap_or(true)
         }
 
-        #[unsafe(method(setXattrOperationsInhibited:))]
-        fn set_xattr_operations_inhibited(&self, _inhibited: bool) {}
-
-        #[unsafe(method(getXattrNamed:ofItem:replyHandler:))]
+        #[unsafe(method(getXattrNamed:ofItem:context:replyHandler:))]
         fn get_xattr(
             &self,
             name: &FSFileName,
             it: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut NSData, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSGetXattrResult, *mut NSError)>,
         ) {
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
@@ -1081,23 +1291,28 @@ define_class!(
             };
             match s.client.getxattr(it.entry().node, &guest) {
                 Ok(v) => reply.call((
-                    Retained::as_ptr(&NSData::with_bytes(&v)).cast_mut(),
+                    Retained::as_ptr(&FSGetXattrResult::initWithXattrValue(
+                        FSGetXattrResult::alloc(),
+                        &NSData::with_bytes(&v),
+                    ))
+                    .cast_mut(),
                     null_mut(),
                 )),
                 Err(e) => fail(errno(&e)),
             }
         }
 
-        #[unsafe(method(setXattrNamed:toData:onItem:policy:replyHandler:))]
+        #[unsafe(method(setXattrNamed:toData:onItem:policy:context:replyHandler:))]
         fn set_xattr(
             &self,
             name: &FSFileName,
             value: Option<&NSData>,
             it: &FSItem,
             policy: FSSetXattrPolicy,
-            reply: &Reply0,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSSetXattrResult, *mut NSError)>,
         ) {
-            let fail = |e: Retained<NSError>| reply.call((err_ptr(&e),));
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
             let Ok(s) = self.ivars().live() else {
                 return fail(posix_error(libc::EIO));
             };
@@ -1123,16 +1338,24 @@ define_class!(
                     .setxattr(node, &guest, &v.to_vec(), p.0.min(2) as u32),
             };
             match done {
-                Ok(()) => reply.call((null_mut(),)),
+                Ok(()) => reply.call((
+                    Retained::as_ptr(&FSSetXattrResult::initWithFreeSpace(
+                        FSSetXattrResult::alloc(),
+                        None,
+                    ))
+                    .cast_mut(),
+                    null_mut(),
+                )),
                 Err(e) => fail(errno(&e)),
             }
         }
 
-        #[unsafe(method(listXattrsOfItem:replyHandler:))]
+        #[unsafe(method(listXattrsOfItem:context:replyHandler:))]
         fn list_xattrs(
             &self,
             it: &FSItem,
-            reply: &DynBlock<dyn Fn(*mut NSArray<FSFileName>, *mut NSError)>,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSListXattrsResult, *mut NSError)>,
         ) {
             let Ok(s) = self.ivars().live() else {
                 return reply.call((null_mut(), err_ptr(&posix_error(libc::EIO))));
@@ -1154,7 +1377,14 @@ define_class!(
                 .map(|n| FSFileName::from_bytes(&n))
                 .collect();
             let array = NSArray::from_retained_slice(&shown);
-            reply.call((Retained::as_ptr(&array).cast_mut(), null_mut()));
+            reply.call((
+                Retained::as_ptr(&FSListXattrsResult::initWithXattrNames(
+                    FSListXattrsResult::alloc(),
+                    &array,
+                ))
+                .cast_mut(),
+                null_mut(),
+            ));
         }
     }
 );

@@ -129,8 +129,12 @@ CARGO_PROFILE=
 [ "$PROFILE" = release ] && CARGO_PROFILE=--release
 
 step "cargo build ($PROFILE, --features fskit)"
+# The plugin binary runs on 26; the FSKit module adopts the macOS 27
+# FSVolumeHandler API, so it is built — and declared — for 27 only.
 MACOSX_DEPLOYMENT_TARGET=26.0 cargo build $CARGO_PROFILE --features fskit \
-    --bin container-mount --bin container-mount-fskit
+    --bin container-mount
+MACOSX_DEPLOYMENT_TARGET=27.0 cargo build $CARGO_PROFILE --features fskit \
+    --bin container-mount-fskit
 
 step "guest servers"
 scripts/build-servers.sh
