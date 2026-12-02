@@ -221,11 +221,10 @@ impl Live {
 
     /// Fresh attributes for `entry` — a getattr round trip, for the
     /// result objects macOS 27 wants post-op attributes in.
-    fn attrs_of(
-        &self,
-        entry: &Arc<Entry>,
-    ) -> Result<Retained<FSItemAttributes>, ClientError> {
-        self.client.getattr(entry.node).map(|a| self.attributes(entry, &a))
+    fn attrs_of(&self, entry: &Arc<Entry>) -> Result<Retained<FSItemAttributes>, ClientError> {
+        self.client
+            .getattr(entry.node)
+            .map(|a| self.attributes(entry, &a))
     }
 
     /// Record a server answer in the tree and return its item.
@@ -547,36 +546,29 @@ define_class!(
                         .entry()
                         .parent()
                         .unwrap_or_else(|| Arc::clone(s.tree.root()));
-                    match s
-                        .tree
-                        .handle(&up)
-                        .ok_or_else(|| posix_error(libc::ENOENT))
-                    {
-                        Ok(h) => s
-                            .attrs_of(&up)
-                            .map_err(|e| errno(&e))
-                            .map(|a| (h, a)),
+                    match s.tree.handle(&up).ok_or_else(|| posix_error(libc::ENOENT)) {
+                        Ok(h) => s.attrs_of(&up).map_err(|e| errno(&e)).map(|a| (h, a)),
                         Err(e) => Err(e),
                     }
                 }
                 _ => match s.client.lookup(dir.entry().node, &bytes) {
-                    Ok((node, attr)) => s
-                        .found(dir.entry(), &bytes, node, attr.kind)
-                        .map(|it| {
-                            let a = s.attributes(it.entry(), &attr);
-                            (it, a)
-                        }),
+                    Ok((node, attr)) => s.found(dir.entry(), &bytes, node, attr.kind).map(|it| {
+                        let a = s.attributes(it.entry(), &attr);
+                        (it, a)
+                    }),
                     Err(e) => Err(errno(&e)),
                 },
             };
             match found {
                 Ok((it, attrs)) => reply.call((
-                    Retained::as_ptr(&FSLookupItemResult::initWithFoundItem_itemName_itemAttributes(
-                        FSLookupItemResult::alloc(),
-                        &it,
-                        &FSFileName::from_bytes(&bytes),
-                        &attrs,
-                    ))
+                    Retained::as_ptr(
+                        &FSLookupItemResult::initWithFoundItem_itemName_itemAttributes(
+                            FSLookupItemResult::alloc(),
+                            &it,
+                            &FSFileName::from_bytes(&bytes),
+                            &attrs,
+                        ),
+                    )
                     .cast_mut(),
                     null_mut(),
                 )),
@@ -791,11 +783,13 @@ define_class!(
                     let shown = symlink::present(s.options.symlinks, &s.shares, &dir, &raw);
                     match s.attrs_of(it.entry()).map_err(|e| errno(&e)) {
                         Ok(attrs) => reply.call((
-                            Retained::as_ptr(&FSReadSymlinkResult::initWithContents_symlinkAttributes(
-                                FSReadSymlinkResult::alloc(),
-                                &FSFileName::from_bytes(&shown),
-                                &attrs,
-                            ))
+                            Retained::as_ptr(
+                                &FSReadSymlinkResult::initWithContents_symlinkAttributes(
+                                    FSReadSymlinkResult::alloc(),
+                                    &FSFileName::from_bytes(&shown),
+                                    &attrs,
+                                ),
+                            )
                             .cast_mut(),
                             null_mut(),
                         )),
@@ -853,17 +847,14 @@ define_class!(
                 FSItemType::Directory => s.client.mkdir(dir.entry().node, &bytes, perm),
                 _ => return fail(posix_error(libc::ENOTSUP)),
             };
-            let made = made
-                .map_err(|e| errno(&e))
-                .and_then(|(node, attr)| {
-                    s.found(dir.entry(), &bytes, node, attr.kind)
-                        .and_then(|it| {
-                            let dir_attrs =
-                                s.attrs_of(dir.entry()).map_err(|e| errno(&e))?;
-                            let item_attrs = s.attributes(it.entry(), &attr);
-                            Ok((it, item_attrs, dir_attrs))
-                        })
-                });
+            let made = made.map_err(|e| errno(&e)).and_then(|(node, attr)| {
+                s.found(dir.entry(), &bytes, node, attr.kind)
+                    .and_then(|it| {
+                        let dir_attrs = s.attrs_of(dir.entry()).map_err(|e| errno(&e))?;
+                        let item_attrs = s.attributes(it.entry(), &attr);
+                        Ok((it, item_attrs, dir_attrs))
+                    })
+            });
             match made {
                 Ok((it, item_attrs, dir_attrs)) => reply.call((
                     Retained::as_ptr(&FSCreateItemResult::initWithNewItem_newItemName_newItemAttributes_directoryAttributes_freeSpace(
@@ -911,10 +902,8 @@ define_class!(
                 .and_then(|(node, _)| {
                     s.found(dir.entry(), &bytes, node, FileKind::Symlink)
                         .and_then(|it| {
-                            let item_attrs =
-                                s.attrs_of(it.entry()).map_err(|e| errno(&e))?;
-                            let dir_attrs =
-                                s.attrs_of(dir.entry()).map_err(|e| errno(&e))?;
+                            let item_attrs = s.attrs_of(it.entry()).map_err(|e| errno(&e))?;
+                            let dir_attrs = s.attrs_of(dir.entry()).map_err(|e| errno(&e))?;
                             Ok((it, item_attrs, dir_attrs))
                         })
                 });
@@ -1014,7 +1003,7 @@ define_class!(
                 return fail(errno(&e));
             }
             s.tree.removed(to_dir.entry(), &to);
-            if let Err(_) = s.tree.renamed(it.entry(), to_dir.entry(), &to) {
+            if s.tree.renamed(it.entry(), to_dir.entry(), &to).is_err() {
                 return fail(posix_error(libc::EIO));
             }
             let attrs = s
@@ -1247,12 +1236,14 @@ define_class!(
             }
             match s.attrs_of(it.entry()) {
                 Ok(attrs) => reply.call((
-                    Retained::as_ptr(&FSWriteFileResult::initWithBytesWritten_itemAttributes_freeSpace(
-                        FSWriteFileResult::alloc(),
-                        done,
-                        &attrs,
-                        None,
-                    ))
+                    Retained::as_ptr(
+                        &FSWriteFileResult::initWithBytesWritten_itemAttributes_freeSpace(
+                            FSWriteFileResult::alloc(),
+                            done,
+                            &attrs,
+                            None,
+                        ),
+                    )
                     .cast_mut(),
                     null_mut(),
                 )),

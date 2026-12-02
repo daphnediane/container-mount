@@ -20,7 +20,9 @@ use std::ffi::{c_char, c_int, c_long, c_void};
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{NSObject, NSObjectProtocol};
-use objc2::{AnyThread, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send};
+use objc2::{
+    AnyThread, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send,
+};
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSInteger, NSString, NSUInteger, NSURL, NSUUID,
 };
@@ -769,8 +771,10 @@ extern_class!(
 impl FSEnumerateDirectoryResult {
     extern_methods!(
         #[unsafe(method(initWithVerifier:))]
-        pub fn initWithVerifier(this: Allocated<Self>, verifier: FSDirectoryVerifier)
-        -> Retained<Self>;
+        pub fn initWithVerifier(
+            this: Allocated<Self>,
+            verifier: FSDirectoryVerifier,
+        ) -> Retained<Self>;
     );
 }
 
