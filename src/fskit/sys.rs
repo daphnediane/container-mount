@@ -21,8 +21,12 @@ use block2::DynBlock;
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, AnyProtocol, NSObject, NSObjectProtocol, ProtocolBuilder};
-use objc2::{extern_class, extern_conformance, extern_methods, extern_protocol, sel};
-use objc2_foundation::{NSArray, NSData, NSError, NSInteger, NSString, NSUInteger, NSURL, NSUUID};
+use objc2::{
+    AnyThread, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send, sel,
+};
+use objc2_foundation::{
+    NSArray, NSData, NSDictionary, NSError, NSInteger, NSString, NSUInteger, NSURL, NSUUID,
+};
 
 macro_rules! ns_enum {
     ($(#[$m:meta])* $name:ident($repr:ty) { $($variant:ident = $value:expr),* $(,)? }) => {
@@ -141,6 +145,20 @@ pub fn posix_error(code: c_int) -> Retained<NSError> {
     // SAFETY: FSKit's function returns a non-null, autoreleased error.
     unsafe { Retained::retain_autoreleased(fs_errorForPOSIXError(code)) }
         .expect("fs_errorForPOSIXError returns non-null")
+}
+
+/// `posix_error` with a `NSLocalizedDescriptionKey` override, so
+/// `mount(8)` prints why a load failed instead of bare strerror.
+#[must_use]
+pub fn posix_error_msg(code: c_int, msg: &str) -> Retained<NSError> {
+    let key = NSString::from_str("NSLocalizedDescription");
+    let value = NSString::from_str(msg);
+    let user_info = NSDictionary::from_slices(&[&*key], &[&*value]);
+    let domain = NSString::from_str("NSPOSIXErrorDomain");
+    unsafe {
+        let this = NSError::alloc();
+        msg_send![this, initWithDomain:&*domain, code:code as NSInteger, userInfo:&*user_info]
+    }
 }
 
 // --- Names, identifiers, resources ---------------------------------------

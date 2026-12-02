@@ -73,13 +73,17 @@ container at all).
 
 1. `container mount attach web ~/mnt` (or a bare `mount -F …`) asks
    FSKit to load `container-mount://web` with the given options.
-2. The module parses the options, then sends the agent `connect {
-   target, user, read_only }`.
+2. `loadResource` validates the URL and holds a pending volume; on
+   macOS 27 the task options are delivered to `activate`, not to
+   `loadResource` (*verified*: `taskOptions` at load is empty even with
+   `-o` given; at `activate` it is `["-o", "…"]`), so the parse happens
+   there. `activate` sends the agent `connect { target, user,
+   read_only }`.
 3. The agent does exactly what `container mount ls` does today —
    inspect, deliver, `exec -d … serve --once`, dial — and replies with
    the dialed fd, the token, and the container's share table (for
    `symlinks=shares`).
-4. The module runs `Client::handshake` on the fd and builds the
+4. `activate` runs `Client::handshake` on the fd and finishes the
    volume. From then on the agent is out of the data path; the server
    exits when the volume unmounts and its one session ends.
 
@@ -188,8 +192,14 @@ with a lookup exception is the documented pattern, and it lets a bare
 
 FSKit hands the module `mount`'s arguments as `FSTaskOptions`
 (`-o a,b=c` arrives as `-o` `a,b=c`; the unary-filesystem contract
-adds `--rdonly` and `-f`). `src/fskit/options.rs` parses them; an
-unknown or malformed option fails the mount instead of being ignored.
+adds `--rdonly` and `-f`). macOS 27 delivers them at `activate`, so
+`src/fskit/options.rs` parses them there (a `loadResource`-time parse
+still covers older systems, which pass them at load). An unknown or
+malformed option fails the mount instead of being ignored. One
+consequence: `name=` fixes the Finder volume name at
+`initWithVolumeID:volumeName:`, which runs at `loadResource` — before
+the options exist — so `name=` is only honored where options arrive
+at load.
 
 **Safe defaults, explicit relaxation.** Every default is the
 conservative choice, and each relaxation is a named option the user
@@ -454,10 +464,11 @@ To land in [security.md](security.md) with the code:
 | ----- | ------------------------------------------------------------- | ------------------------------------------ |
 | 0     | this document; option parsing and symlink modes in the lib    | unit tests                                 |
 | 1     | bindings, volume, agent, ad-hoc bundle, `fskit install`       | `ls -R` over a mounted alpine container    |
-| 2     | writes: create, mkdir, rename, remove, setattr, links, xattrs | Finder copy in and out, `git clone` inside |
+| 1     | remaining checks: live mount options; `-o suid` ([#28])       | live-mount checks pass                     |
+| 2     | writes: create, mkdir, rename, remove, setattr, links, xattrs ([#29]) | Finder copy in and out, `git clone` inside |
 | 3     | `attach`/`detach`/`list` ([#20])                              | `container mount web ~/mnt`                |
-| 4     | Developer ID signing, `.pkg` payload, notices for fskit deps  | release gate with the app in the payload   |
-| later | macOS 27 handlers, cache invalidation ([#8]), reconnect       | guest edits show without remount           |
+| 4     | Developer ID signing, `.pkg` payload, notices, team pin ([#30], [#31]) | release gate with the app in the payload   |
+| later | macOS 27 handlers ([#27]), cache invalidation ([#8]), reconnect ([#32]) | guest edits show without remount           |
 
 ## Open questions
 
@@ -468,12 +479,22 @@ to a volume that adopts only the deprecated `FSVolumeOperations`
 sandbox; and the kernel flags reach the kernel (`nosuid,nodev,noowners`
 by default, `-o owners` honored).
 
-- Whether enabling the module persists across rebuilds (registration
-  may be stateful per path and identity).
+Answered by the first rebuild (2026-12-01): enabling the module does
+**not** persist — replacing the app drops both its pluginkit
+registration and the System Settings switch, so every reinstall needs
+`fskit install` and the toggle again.
+
 - Pinning the team in the agent's peer requirement once every
-  mountable build is profile-signed (the identifier alone today).
+  mountable build is profile-signed (the identifier alone today)
+  ([#31]).
 
 [#7]: https://github.com/daphnediane/container-mount/issues/7
 [#8]: https://github.com/daphnediane/container-mount/issues/8
 [#20]: https://github.com/daphnediane/container-mount/issues/20
+[#27]: https://github.com/daphnediane/container-mount/issues/27
+[#28]: https://github.com/daphnediane/container-mount/issues/28
+[#29]: https://github.com/daphnediane/container-mount/issues/29
+[#30]: https://github.com/daphnediane/container-mount/issues/30
+[#31]: https://github.com/daphnediane/container-mount/issues/31
+[#32]: https://github.com/daphnediane/container-mount/issues/32
 [`symlink::confine`]: ../../src/symlink.rs

@@ -26,8 +26,10 @@ and audited against the commit log.
   effective on a live mount), and devices show
   as plain files. The module needs a provisioning profile for the FSKit
   entitlement, even for local testing. Mounting and reading an alpine
-  container is verified end to end; writes, `attach`/`detach`, and the
-  signed `.pkg` come later ([#7]).
+  container is verified end to end, including all three symlink modes,
+  `rdonly`, and option rejection; on macOS 27 `name=` is not yet
+  honored, since mount options arrive after the volume name is fixed.
+  Writes, `attach`/`detach`, and the signed `.pkg` come later ([#7]).
 
 ### Changed
 

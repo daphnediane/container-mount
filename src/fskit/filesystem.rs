@@ -9,7 +9,6 @@
 //! (docs/design/fskit.md "The module").
 
 use std::ffi::{c_char, c_int};
-use std::os::unix::net::UnixStream;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 
@@ -19,14 +18,9 @@ use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSError, NSObject, NSString, NSUUID};
 
-use super::agent;
-use super::options::{self, Options, Owners};
-use super::present::OwnerMap;
+use super::options::{self, Options};
 use super::sys::*;
 use super::volume::Volume;
-use crate::client::Client;
-use crate::connect::Stream;
-use crate::symlink::Share;
 
 /// `EXExtensionPrincipalClass` in the module's `Info.plist`.
 pub const PRINCIPAL_CLASS: &str = "ContainerMountFileSystem";
@@ -94,7 +88,7 @@ define_class!(
                 }
                 Err((code, msg)) => {
                     log(&msg);
-                    reply.call((null_mut(), Retained::as_ptr(&posix_error(code)).cast_mut()));
+                    reply.call((null_mut(), Retained::as_ptr(&posix_error_msg(code, &msg)).cast_mut()));
                 }
             }
         }
@@ -134,35 +128,19 @@ impl FileSystem {
             .volume
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
+        // A volume that never activated (a failed `activate` leaves it
+        // in the slot until `unloadResource`) may be replaced outright.
+        if let Some(old) = slot.as_ref()
+            && old.is_live()
+        {
             return Err((libc::EBUSY, format!("{target} is already loaded")));
         }
-        let granted = agent::request(&agent::Request {
-            target: target.clone(),
-            user: options.user.clone(),
-            read_only: options.read_only,
-        })
-        .map_err(|e| (libc::EIO, format!("{target}: {e}")))?;
-        let client = Client::handshake(Stream::Unix(UnixStream::from(granted.fd)), &granted.token)
-            .map_err(|e| (libc::EIO, format!("{target}: {e}")))?;
-        let shares = granted
-            .shares
-            .iter()
-            .filter_map(|(guest, host)| Share::new(guest.as_bytes(), host.as_bytes()))
-            .collect();
-        let owners = match options.owners {
-            Owners::Guest => OwnerMap::new(Owners::Guest, (0, 0), (0, 0)),
-            Owners::Mapped => {
-                let u = client
-                    .lookup_user(granted.user.as_bytes())
-                    .map_err(|e| (libc::EIO, format!("{target}: user `{}`: {e}", granted.user)))?;
-                // SAFETY: getuid/getgid can't fail.
-                let host = unsafe { (libc::getuid(), libc::getgid()) };
-                OwnerMap::new(Owners::Mapped, (u.uid, u.gid), host)
-            }
-        };
+        // `name=` is read here because the volume name is fixed at
+        // `initWithVolumeID:volumeName:` — on macOS 27, where `-o`
+        // options arrive at `activate`, a `name=` passed there comes
+        // too late to apply.
         let name = options.name.clone().unwrap_or_else(|| target.clone());
-        let volume = Volume::new(client, options, shares, owners, &name);
+        let volume = Volume::new(target, options, &name);
         *slot = Some(volume.clone());
         Ok(volume)
     }

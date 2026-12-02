@@ -168,7 +168,9 @@ impl Options {
                 self.name = Some(v.to_owned());
             }
             k if value.is_none() && KERNEL.contains(&k) => {}
-            _ => return Err(bad(format!("unknown mount option `{opt}`"))),
+            // The key, never the value: a `-o key=secret` typo must not
+            // echo `secret` into `mount`'s output or the log.
+            _ => return Err(bad(format!("unknown mount option `{key}`"))),
         }
         Ok(())
     }
@@ -306,6 +308,7 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
         let e = parse(&["-o", "color=red"]).unwrap_err();
-        assert!(e.to_string().contains("color=red"), "{e}");
+        assert!(e.to_string().contains("color"), "{e}");
+        assert!(!e.to_string().contains("red"), "{e}");
     }
 }

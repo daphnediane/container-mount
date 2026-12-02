@@ -16,8 +16,9 @@
 //! Calls are answered synchronously on FSKit's queue; the client
 //! pipelines requests from concurrent callers over its one connection.
 
+use std::os::unix::net::UnixStream;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use block2::DynBlock;
 use objc2::rc::Retained;
@@ -25,11 +26,13 @@ use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_foundation::{NSArray, NSData, NSError, NSInteger, NSObject, NSString, NSUUID};
 
-use super::options::{Options, Xattrs};
+use super::agent;
+use super::options::{Options, Owners, Xattrs};
 use super::present::{FileIds, OwnerMap, ROOT_FILE_ID, xattr_to_guest, xattr_to_host};
 use super::sys::*;
 use super::tree::{Entry, Tree};
 use crate::client::{Client, Error as ClientError};
+use crate::connect::Stream;
 use crate::mode;
 use crate::proto::{
     Attr, CAP_DIR_SYNC, CAP_XATTR, FileHandle, FileKind, MAX_IO, OpenFlags, SetAttr, Time, TimeSet,
@@ -100,7 +103,23 @@ fn item(obj: &FSItem) -> Option<&Item> {
 
 // --- The volume -------------------------------------------------------------
 
+/// A volume is born *pending*: macOS 27 delivers the mount's task
+/// options at `activate`, not `loadResource`, so the parse, the agent
+/// connection, and everything derived from it land in `activate`
+/// ([`Volume::activate`]). `pending` holds what `loadResource` knew —
+/// its own (empty on 27) options, honored if `activate` gets none —
+/// and `live` is `None` until activation succeeds.
 pub struct State {
+    pending: Mutex<Pending>,
+    live: OnceLock<Live>,
+}
+
+pub struct Pending {
+    target: String,
+    options: Options,
+}
+
+pub struct Live {
     client: Client,
     tree: Tree<Retained<Item>>,
     options: Options,
@@ -109,7 +128,7 @@ pub struct State {
     owners: OwnerMap,
 }
 
-impl State {
+impl Live {
     fn read_only(&self) -> Result<(), Retained<NSError>> {
         if self.options.read_only {
             Err(posix_error(libc::EROFS))
@@ -246,6 +265,70 @@ impl State {
     }
 }
 
+impl State {
+    /// The connected state; `EIO` until `activate` completes.
+    fn live(&self) -> Result<&Live, Retained<NSError>> {
+        self.live.get().ok_or_else(|| posix_error(libc::EIO))
+    }
+
+    /// `activate`: parse the task options (which macOS 27 delivers
+    /// here, not at `loadResource`), connect the session through the
+    /// agent, and answer with the root item.
+    fn activate(&self, options: &FSTaskOptions) -> Result<Retained<Item>, Retained<NSError>> {
+        let args: Vec<String> = options
+            .taskOptions()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let parsed = if args.is_empty() {
+            pending.options.clone()
+        } else {
+            Options::parse(&args).map_err(|e| posix_error_msg(libc::EINVAL, &e.to_string()))?
+        };
+        if self.live.get().is_none() {
+            let granted = agent::request(&agent::Request {
+                target: pending.target.clone(),
+                user: parsed.user.clone(),
+                read_only: parsed.read_only,
+            })
+            .map_err(|e| posix_error_msg(libc::EIO, &format!("{}: {e}", pending.target)))?;
+            let client =
+                Client::handshake(Stream::Unix(UnixStream::from(granted.fd)), &granted.token)
+                    .map_err(|e| posix_error_msg(libc::EIO, &format!("{}: {e}", pending.target)))?;
+            let shares = granted
+                .shares
+                .iter()
+                .filter_map(|(guest, host)| Share::new(guest.as_bytes(), host.as_bytes()))
+                .collect();
+            let owners = match parsed.owners {
+                Owners::Guest => OwnerMap::new(Owners::Guest, (0, 0), (0, 0)),
+                Owners::Mapped => {
+                    let u = client.lookup_user(granted.user.as_bytes()).map_err(|e| {
+                        posix_error_msg(libc::EIO, &format!("{}: {e}", pending.target))
+                    })?;
+                    // SAFETY: getuid/getgid can't fail.
+                    let host = unsafe { (libc::getuid(), libc::getgid()) };
+                    OwnerMap::new(Owners::Mapped, (u.uid, u.gid), host)
+                }
+            };
+            let root = client.root_attr().clone();
+            let _ = self.live.set(Live {
+                ids: FileIds::new(root.dev, root.ino),
+                tree: Tree::new(FileKind::Dir, Item::new),
+                client,
+                options: parsed,
+                shares,
+                owners,
+            });
+        }
+        let l = self.live.get().ok_or_else(|| posix_error(libc::EIO))?;
+        l.tree
+            .handle(l.tree.root())
+            .ok_or_else(|| posix_error(libc::EIO))
+    }
+}
+
 /// FSKit type and `S_IFMT` bits. Devices become plain files: FSKit
 /// carries no `rdev`, and a device node the host kernel opened itself
 /// would bypass the server.
@@ -325,7 +408,15 @@ define_class!(
 
         #[unsafe(method_id(volumeStatistics))]
         fn volume_statistics(&self) -> Retained<FSStatFSResult> {
-            self.ivars().statistics()
+            self.ivars()
+                .live()
+                .map(|l| l.statistics())
+                .unwrap_or_else(|_| {
+                    FSStatFSResult::initWithFileSystemTypeName(
+                        FSStatFSResult::alloc(),
+                        &NSString::from_str(TYPE_NAME),
+                    )
+                })
         }
 
         #[unsafe(method(mountWithOptions:replyHandler:))]
@@ -340,7 +431,9 @@ define_class!(
 
         #[unsafe(method(synchronizeWithFlags:replyHandler:))]
         fn synchronize(&self, _flags: FSSyncFlags, reply: &Reply0) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((err_ptr(&posix_error(libc::EIO)),));
+            };
             match s.client.caps() & CAP_DIR_SYNC != 0 && !s.options.read_only {
                 true => match s.client.syncfs(crate::proto::ROOT) {
                     Ok(()) => reply.call((null_mut(),)),
@@ -352,8 +445,9 @@ define_class!(
 
         #[unsafe(method(reclaimItem:replyHandler:))]
         fn reclaim(&self, it: &FSItem, reply: &Reply0) {
-            if let Some(it) = item(it) {
-                let s = self.ivars();
+            if let Some(it) = item(it)
+                && let Ok(s) = self.ivars().live()
+            {
                 let open =
                     std::mem::take(&mut *it.ivars().open.lock().unwrap_or_else(|e| e.into_inner()));
                 if let Some(fh) = open.fh {
@@ -372,13 +466,23 @@ define_class!(
         #[unsafe(method(activateWithOptions:replyHandler:))]
         fn activate(
             &self,
-            _options: &FSTaskOptions,
+            options: &FSTaskOptions,
             reply: &DynBlock<dyn Fn(*mut FSItem, *mut NSError)>,
         ) {
-            let tree = &self.ivars().tree;
-            match tree.handle(tree.root()) {
-                Some(it) => reply.call((Retained::as_ptr(&it).cast_mut().cast(), null_mut())),
-                None => reply.call((null_mut(), err_ptr(&posix_error(libc::EIO)))),
+            match self.ivars().activate(options) {
+                Ok(it) => reply.call((Retained::as_ptr(&it).cast_mut().cast(), null_mut())),
+                Err(e) => {
+                    reply.call((null_mut(), err_ptr(&e)));
+                    // A failed activate leaves the resource "busy" in
+                    // fskitd until this process dies; exit so a retry
+                    // can mount. Each volume has its own process, so
+                    // only this mount is lost — the reply is on the
+                    // wire, but give it a beat to flush.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        std::process::exit(0);
+                    });
+                }
             }
         }
 
@@ -394,8 +498,10 @@ define_class!(
             dir: &FSItem,
             reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let Some(dir) = item(dir) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -433,7 +539,9 @@ define_class!(
             it: &FSItem,
             reply: &DynBlock<dyn Fn(*mut FSItemAttributes, *mut NSError)>,
         ) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((null_mut(), err_ptr(&posix_error(libc::EIO))));
+            };
             let Some(it) = item(it) else {
                 return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
             };
@@ -453,8 +561,10 @@ define_class!(
             it: &FSItem,
             reply: &DynBlock<dyn Fn(*mut FSItemAttributes, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let Some(it) = item(it) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -513,7 +623,9 @@ define_class!(
             // Server cookies stay valid across changes (the server
             // seekdirs statelessly), so one verifier serves forever.
             const VERIFIER: FSDirectoryVerifier = 1;
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((VERIFIER, err_ptr(&posix_error(libc::EIO))));
+            };
             let Some(dir) = item(dir) else {
                 return reply.call((VERIFIER, err_ptr(&posix_error(libc::EINVAL))));
             };
@@ -583,7 +695,9 @@ define_class!(
             it: &FSItem,
             reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
         ) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((null_mut(), err_ptr(&posix_error(libc::EIO))));
+            };
             let Some(it) = item(it) else {
                 return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
             };
@@ -610,8 +724,10 @@ define_class!(
             attrs: &FSItemSetAttributesRequest,
             reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let Some(dir) = item(dir) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -667,8 +783,10 @@ define_class!(
             contents: &FSFileName,
             reply: &DynBlock<dyn Fn(*mut FSItem, *mut FSFileName, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let Some(dir) = item(dir) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -701,8 +819,10 @@ define_class!(
             dir: &FSItem,
             reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let (Some(it), Some(dir)) = (item(it), item(dir)) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -735,8 +855,10 @@ define_class!(
             _over: Option<&FSItem>,
             reply: &DynBlock<dyn Fn(*mut FSFileName, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let (Some(it), Some(from_dir), Some(to_dir)) = (item(it), item(from_dir), item(to_dir))
             else {
                 return fail(posix_error(libc::EINVAL));
@@ -763,8 +885,10 @@ define_class!(
 
         #[unsafe(method(removeItem:named:fromDirectory:replyHandler:))]
         fn remove(&self, it: &FSItem, name: &FSFileName, dir: &FSItem, reply: &Reply0) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((err_ptr(&e),));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let (Some(it), Some(dir)) = (item(it), item(dir)) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -790,7 +914,9 @@ define_class!(
     unsafe impl FSVolumeOpenCloseOperations for Volume {
         #[unsafe(method(openItem:withModes:replyHandler:))]
         fn open_item(&self, it: &FSItem, modes: FSVolumeOpenModes, reply: &Reply0) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((err_ptr(&posix_error(libc::EIO)),));
+            };
             let Some(it) = item(it) else {
                 return reply.call((err_ptr(&posix_error(libc::EINVAL)),));
             };
@@ -814,8 +940,10 @@ define_class!(
             {
                 let open =
                     std::mem::take(&mut *it.ivars().open.lock().unwrap_or_else(|e| e.into_inner()));
-                if let Some(fh) = open.fh {
-                    let _ = self.ivars().client.release(fh);
+                if let Some(fh) = open.fh
+                    && let Ok(s) = self.ivars().live()
+                {
+                    let _ = s.client.release(fh);
                 }
             }
             reply.call((null_mut(),));
@@ -832,7 +960,9 @@ define_class!(
             buffer: &FSMutableFileDataBuffer,
             reply: &DynBlock<dyn Fn(usize, *mut NSError)>,
         ) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((0, err_ptr(&posix_error(libc::EIO))));
+            };
             let Some(it) = item(it) else {
                 return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
             };
@@ -871,7 +1001,9 @@ define_class!(
             offset: libc::off_t,
             reply: &DynBlock<dyn Fn(usize, *mut NSError)>,
         ) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((0, err_ptr(&posix_error(libc::EIO))));
+            };
             let Some(it) = item(it) else {
                 return reply.call((0, err_ptr(&posix_error(libc::EINVAL))));
             };
@@ -906,7 +1038,7 @@ define_class!(
     unsafe impl FSVolumeXattrOperations for Volume {
         #[unsafe(method(xattrOperationsInhibited))]
         fn xattr_operations_inhibited(&self) -> bool {
-            !self.ivars().xattrs()
+            self.ivars().live().map(|l| !l.xattrs()).unwrap_or(true)
         }
 
         #[unsafe(method(setXattrOperationsInhibited:))]
@@ -919,8 +1051,10 @@ define_class!(
             it: &FSItem,
             reply: &DynBlock<dyn Fn(*mut NSData, *mut NSError)>,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let Some(it) = item(it) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -949,8 +1083,10 @@ define_class!(
             policy: FSSetXattrPolicy,
             reply: &Reply0,
         ) {
-            let s = self.ivars();
             let fail = |e: Retained<NSError>| reply.call((err_ptr(&e),));
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
             let Some(it) = item(it) else {
                 return fail(posix_error(libc::EINVAL));
             };
@@ -984,7 +1120,9 @@ define_class!(
             it: &FSItem,
             reply: &DynBlock<dyn Fn(*mut NSArray<FSFileName>, *mut NSError)>,
         ) {
-            let s = self.ivars();
+            let Ok(s) = self.ivars().live() else {
+                return reply.call((null_mut(), err_ptr(&posix_error(libc::EIO))));
+            };
             let Some(it) = item(it) else {
                 return reply.call((null_mut(), err_ptr(&posix_error(libc::EINVAL))));
             };
@@ -1008,27 +1146,23 @@ define_class!(
 );
 
 impl Volume {
-    /// A volume over an authenticated session.
-    pub fn new(
-        client: Client,
-        options: Options,
-        shares: Vec<Share>,
-        owners: OwnerMap,
-        name: &str,
-    ) -> Retained<Volume> {
-        let root = client.root_attr().clone();
+    /// A pending volume: the session connects at `activate`, where
+    /// macOS 27 delivers the task options.
+    pub fn new(target: String, options: Options, name: &str) -> Retained<Volume> {
         let state = State {
-            ids: FileIds::new(root.dev, root.ino),
-            tree: Tree::new(FileKind::Dir, Item::new),
-            client,
-            options,
-            shares,
-            owners,
+            pending: Mutex::new(Pending { target, options }),
+            live: OnceLock::new(),
         };
         let id = FSVolumeIdentifier::initWithUUID(FSVolumeIdentifier::alloc(), &NSUUID::new());
         let this = Volume::alloc().set_ivars(state);
         unsafe {
             msg_send![super(this), initWithVolumeID: &*id, volumeName: &*FSFileName::from_bytes(name.as_bytes())]
         }
+    }
+
+    /// Activation succeeded at least once — used to let a fresh
+    /// `loadResource` replace a volume that never went live.
+    pub fn is_live(&self) -> bool {
+        self.ivars().live.get().is_some()
     }
 }
