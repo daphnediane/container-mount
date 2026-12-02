@@ -22,14 +22,14 @@ and audited against the commit log.
   `owners=guest|mapped`, `xattrs=user|all|off`, `rdonly`, `name=`.
   Defaults are the safe choices and each relaxation is a named opt-in:
   mounts come up `noowners,nosuid,nodev` like other macOS user mounts,
-  presented modes drop setuid/setgid unless `-o suid` (not yet
-  effective on a live mount), and devices show
+  presented modes drop setuid/setgid unless `-o suid`, and devices show
   as plain files. The module needs a provisioning profile for the FSKit
-  entitlement, even for local testing. Mounting and reading an alpine
-  container is verified end to end, including all three symlink modes,
-  `rdonly`, and option rejection; on macOS 27 `name=` is not yet
-  honored, since mount options arrive after the volume name is fixed.
-  Writes, `attach`/`detach`, and the signed `.pkg` come later ([#7]).
+  entitlement, even for local testing. Mounting, reading, and writing an
+  alpine container is verified end to end, including all three symlink
+  modes, `rdonly`, option rejection, `suid`, and the write ops
+  (create, rename, remove, links, xattrs); on macOS 27 `name=` is not
+  yet honored, since mount options arrive after the volume name is
+  fixed. `attach`/`detach` and the signed `.pkg` come later ([#7]).
 
 ### Changed
 

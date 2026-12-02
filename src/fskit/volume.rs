@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use block2::DynBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
+use objc2::{AnyThread, ClassType, DefinedClass, Message, define_class, ffi, msg_send};
 use objc2_foundation::{NSArray, NSData, NSError, NSInteger, NSObject, NSString, NSUUID};
 
 use super::agent;
@@ -97,8 +97,22 @@ impl Item {
 }
 
 fn item(obj: &FSItem) -> Option<&Item> {
-    let any: &AnyObject = obj;
-    any.downcast_ref::<Item>()
+    let any: *const AnyObject = obj as *const FSItem as _;
+    // FSKit sometimes passes items it synthesized itself rather than our
+    // `Item` subclass (seen live during a rename: `getAttributes` arrived
+    // for an object whose class does not implement `isKindOfClass:`, so
+    // `AnyObject::downcast_ref` panics in `panic_verify`). Walk the isa
+    // chain directly — no message send, no panic path.
+    let want = Item::class() as *const AnyClass;
+    let mut cls = unsafe { ffi::object_getClass(any) };
+    while !cls.is_null() {
+        if cls == want {
+            // SAFETY: the isa chain includes `Item`, so `obj` is one.
+            return Some(unsafe { &*any.cast::<Item>() });
+        }
+        cls = unsafe { ffi::class_getSuperclass(cls) };
+    }
+    None
 }
 
 // --- The volume -------------------------------------------------------------
