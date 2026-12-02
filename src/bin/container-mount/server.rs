@@ -489,12 +489,25 @@ struct Tables {
     next_node: NodeId,
     files: HashMap<FileHandle, Arc<File>>,
     next_fh: FileHandle,
+    /// inotify watch descriptor → (node, is-dir). Node ids are per
+    /// session, so watches are too.
+    by_wd: HashMap<i32, (NodeId, bool)>,
+    /// Nodes already watched (dedupe repeated readdir/open calls).
+    watched: HashMap<NodeId, i32>,
 }
 
 /// One authenticated client session.
 struct Conn {
     shared: Arc<Shared>,
     t: Mutex<Tables>,
+    watcher: Mutex<Option<Arc<Watcher>>>,
+}
+
+/// inotify watches push `Event::Invalidate` to the session: the
+/// module's `FSVolumeDataCacheHandler` turns them into kernel cache
+/// invalidations (docs/design/protocol.md "Events").
+struct Watcher {
+    fd: OwnedFd,
 }
 
 /// A node's fd and facts, copied out of the table so I/O runs unlocked.
@@ -543,6 +556,7 @@ impl Conn {
             Conn {
                 shared,
                 t: Mutex::new(t),
+                watcher: Mutex::new(None),
             },
             present(&st, false),
         ))
@@ -550,6 +564,49 @@ impl Conn {
 
     fn tables(&self) -> R<std::sync::MutexGuard<'_, Tables>> {
         self.t.lock().map_err(|_| Errno::EIO)
+    }
+
+    /// Watch `node`'s fd for guest-side change events. Directories get
+    /// entry+attribute watches, files data+attribute; the `by_wd` table
+    /// is what the event thread resolves a watch descriptor to. On
+    /// `max_user_watches` exhaustion the watch just isn't placed — the
+    /// host then sees no events for that node and its cache entries
+    /// age out instead.
+    ///
+    /// Known gap: a directory only ever `lookup`'d, never `readdir`'d,
+    /// is unwatched, so guest-side create/delete inside it won't
+    /// invalidate the kernel name cache. Watching every looked-up dir
+    /// costs a watch per lookup; `readdir` is the cheap proxy for
+    /// "the kernel built a name cache here".
+    ///
+    /// Returns whether the node ends up watched — `Open` replies carry
+    /// it so the host only grants kernel caching to nodes events can
+    /// actually invalidate. An unwatched node isn't an error: the
+    /// peer just keeps its cache conservative (`noCache`).
+    fn watch(&self, node: NodeId, n: &NodeRef, dir: bool) -> bool {
+        let Some(w) = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        let mask = if dir { DIR_WATCH } else { FILE_WATCH };
+        let mut t = match self.tables() {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        if t.watched.contains_key(&node) {
+            return true;
+        }
+        let wd =
+            unsafe { libc::inotify_add_watch(w.fd.as_raw_fd(), proc_path(n.raw()).as_ptr(), mask) };
+        if wd >= 0 {
+            t.watched.insert(node, wd);
+            t.by_wd.insert(wd, (node, dir));
+        }
+        wd >= 0
     }
 
     fn node(&self, id: NodeId) -> R<NodeRef> {
@@ -644,6 +701,21 @@ impl Conn {
                         let key = (e.dev, e.ino);
                         t.nodes.remove(&node);
                         t.by_ino.remove(&key);
+                        // Nothing on the host can reference the node
+                        // anymore — its watch goes with the table entry.
+                        if let Some(wd) = t.watched.remove(&node) {
+                            t.by_wd.remove(&wd);
+                            if let Some(w) = self
+                                .watcher
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                            {
+                                unsafe {
+                                    libc::inotify_rm_watch(w.fd.as_raw_fd(), wd);
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(Reply::Ok)
@@ -657,7 +729,14 @@ impl Conn {
                 node,
                 cookie,
                 max_entries,
-            } => self.readdir(&self.node(node)?, cookie, max_entries),
+            } => {
+                let n = self.node(node)?;
+                let r = self.readdir(&n, cookie, max_entries);
+                if r.is_ok() {
+                    let _ = self.watch(node, &n, true);
+                }
+                r
+            }
             Op::Open { node, flags } => {
                 let n = self.node(node)?;
                 if n.hidden {
@@ -671,9 +750,9 @@ impl Conn {
                 // Re-open the inode the O_PATH fd pins, not a path.
                 let path = proc_path(n.raw());
                 let fd = openat(libc::AT_FDCWD, &path, open_flags(flags) | libc::O_NOCTTY, 0)?;
-                Ok(Reply::Opened {
-                    fh: self.add_file(File::from(fd))?,
-                })
+                let fh = self.add_file(File::from(fd))?;
+                let watched = self.watch(node, &n, false);
+                Ok(Reply::Opened { fh, watched })
             }
             Op::Read { fh, offset, len } => {
                 let f = self.file(fh)?;
@@ -1413,6 +1492,99 @@ fn remove_own_binary() {
     }
 }
 
+/// inotify masks: a watched directory reports entry churn, a watched
+/// file data changes; both report attribute and lifetime changes.
+const DIR_WATCH: u32 = (libc::IN_MODIFY
+    | libc::IN_ATTRIB
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_MOVED_FROM
+    | libc::IN_MOVED_TO
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF) as u32;
+const FILE_WATCH: u32 =
+    (libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) as u32;
+
+/// `struct inotify_event`'s fixed prefix (name bytes follow).
+const EVENT_HDR: usize = 16;
+
+/// A nonblocking inotify fd; `None` where the kernel lacks it, which
+/// also drops `CAP_EVENTS` from the session's capabilities.
+fn watcher_new() -> Option<Arc<Watcher>> {
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    (fd >= 0)
+        .then(|| Watcher {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+        .map(Arc::new)
+}
+
+/// Push one `Invalidate` per inotify event until the session drops
+/// (`conn` is weak so the reader exits once the session's tables are
+/// gone — a closed fd can't wake a blocked read).
+fn watch_events(conn: std::sync::Weak<Conn>, w: Arc<Watcher>, writer: Arc<Mutex<Stream>>) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(w.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                let Some(conn) = conn.upgrade() else { return };
+                drop(conn);
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let Some(conn) = conn.upgrade() else { return };
+            let mut events: Vec<(NodeId, Invalidate, i32)> = Vec::new();
+            {
+                let Ok(t) = conn.tables() else { return };
+                let mut at = 0usize;
+                while at + EVENT_HDR <= n as usize {
+                    let wd = i32::from_ne_bytes(buf[at..at + 4].try_into().unwrap());
+                    let mask = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap());
+                    let len = u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap());
+                    at += EVENT_HDR + len as usize;
+                    let Some(&(node, dir)) = t.by_wd.get(&wd) else {
+                        continue;
+                    };
+                    let what = if mask
+                        & (libc::IN_DELETE_SELF
+                            | libc::IN_MOVE_SELF
+                            | libc::IN_UNMOUNT
+                            | libc::IN_IGNORED) as u32
+                        != 0
+                    {
+                        Invalidate::Gone
+                    } else if mask & libc::IN_ATTRIB as u32 != 0 {
+                        Invalidate::Attr
+                    } else if dir {
+                        Invalidate::Entries
+                    } else {
+                        Invalidate::Data
+                    };
+                    events.push((node, what, wd));
+                }
+            }
+            // Drop dead watches and send the events.
+            {
+                let Ok(mut t) = conn.tables() else { return };
+                for &(node, what, wd) in &events {
+                    if what == Invalidate::Gone {
+                        t.watched.remove(&node);
+                        t.by_wd.remove(&wd);
+                    }
+                }
+            }
+            for (node, what, _) in events {
+                let msg = ServerMsg::Event(Event::Invalidate { node, what });
+                let Ok(mut w) = writer.lock() else { return };
+                if write_frame(&mut *w, &msg).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+}
+
 /// One client: handshake, then requests fanned out to a worker pool
 /// with responses written back in completion order. Returns whether
 /// the peer proved the token.
@@ -1434,12 +1606,21 @@ fn session(mut s: Stream, token: &[u8], shared: Arc<Shared>) -> io::Result<bool>
         // No detail for a peer that couldn't prove the token.
         return Ok(false);
     }
-    let (conn, root) = Conn::new(shared).map_err(|e| io::Error::from_raw_os_error(e.0))?;
+    let (mut conn, root) = Conn::new(shared).map_err(|e| io::Error::from_raw_os_error(e.0))?;
+    let watcher = watcher_new();
+    *conn.watcher.get_mut().unwrap_or_else(|e| e.into_inner()) = watcher.clone();
+    let caps = CAP_XATTR
+        | CAP_COPY
+        | CAP_SEEK
+        | CAP_FALLOCATE
+        | CAP_DIR_SYNC
+        | CAP_USERS
+        | if watcher.is_some() { CAP_EVENTS } else { 0 };
     write_frame(
         &mut s,
         &ServerAuth {
             mac: server_mac(token, &auth.nonce),
-            caps: CAP_XATTR | CAP_COPY | CAP_SEEK | CAP_FALLOCATE | CAP_DIR_SYNC | CAP_USERS,
+            caps,
             root,
         },
     )?;
@@ -1447,6 +1628,9 @@ fn session(mut s: Stream, token: &[u8], shared: Arc<Shared>) -> io::Result<bool>
 
     let conn = Arc::new(conn);
     let writer = Arc::new(Mutex::new(s.try_clone()?));
+    if let Some(w) = watcher {
+        watch_events(Arc::downgrade(&conn), w, Arc::clone(&writer));
+    }
     let (tx, rx) = mpsc::channel::<Request>();
     let rx = Arc::new(Mutex::new(rx));
     let workers: Vec<_> = (0..WORKERS)

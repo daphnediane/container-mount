@@ -32,7 +32,7 @@ unsafe extern "C" {
 
 /// Write to the unified log (Console.app, `log stream --process
 /// ContainerMount`); the extension has no terminal.
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     let format = NSString::from_str("container-mount: %@");
     let msg = NSString::from_str(msg);
     unsafe { NSLog(&*format, &*msg as *const NSString) };
@@ -187,6 +187,7 @@ mod tests {
             "FSVolumeCommonOperations",
             "FSVolumePathConfOperations",
             "FSVolumeOpenCloseHandler",
+            "FSVolumeDataCacheHandler",
             "FSVolumeReadWriteHandler",
             "FSVolumeXattrHandler",
         ] {
@@ -245,6 +246,7 @@ mod tests {
             "FSVolumeCommonOperations",
             "FSVolumePathConfOperations",
             "FSVolumeOpenCloseHandler",
+            "FSVolumeDataCacheHandler",
             "FSVolumeReadWriteHandler",
             "FSVolumeXattrHandler",
         ] {

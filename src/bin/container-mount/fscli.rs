@@ -381,7 +381,7 @@ pub(crate) fn get(c: &Client, path: &str, dest: Option<&Path>) -> Result<()> {
     let result = match file {
         Some(f) => download(c, r.node, &r.attr, f),
         None => (|| -> Result<()> {
-            let fh = c.open(
+            let (fh, _) = c.open(
                 r.node,
                 OpenFlags {
                     read: true,
@@ -408,7 +408,7 @@ pub(crate) fn get(c: &Client, path: &str, dest: Option<&Path>) -> Result<()> {
 /// Copy guest file `node` (attributes `attr`) into `f`, keeping holes
 /// where the guest has them.
 pub(crate) fn download(c: &Client, node: NodeId, attr: &Attr, mut f: File) -> Result<()> {
-    let fh = c.open(
+    let (fh, _) = c.open(
         node,
         OpenFlags {
             read: true,

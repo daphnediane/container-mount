@@ -489,6 +489,10 @@ pub enum Reply {
     },
     Opened {
         fh: FileHandle,
+        /// `CAP_EVENTS`: the server placed an inotify watch on the
+        /// node, so the host may grant kernel data caching — events
+        /// will actually arrive to invalidate it.
+        watched: bool,
     },
     Data(Vec<u8>),
     Written(u32),

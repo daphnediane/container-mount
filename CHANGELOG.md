@@ -43,6 +43,17 @@ and audited against the commit log.
   `fskit.mount` entitlement ([#30]). `container-mount fskit settings`
   opens the File System Extensions pane.
 
+- **Cache invalidation ([#8]):** guest-side changes show on a mounted
+  volume without remounting. The server places inotify watches on
+  directories the client has read and files it has opened and pushes
+  `Event::Invalidate`s; the module adopts
+  `FSVolumeDataCacheHandler`, grants read-cache or write-through
+  coherency (never write-back) to watched files, and turns events
+  into kernel cache invalidations — including name-cache purges for
+  changed directories and reclamation for deleted ones. Wire change:
+  `Reply::Opened` carries `watched`, so hosts only grant caching
+  where a watch actually landed.
+
 ### Changed
 
 - The protocol's attributes carry the guest device (`dev`), so a mount

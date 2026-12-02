@@ -370,9 +370,12 @@ module adopts the macOS 27 `Handler` protocols only
 `FSVolumeOpenCloseHandler`, `FSVolumeReadWriteHandler`): `container`
 is only partially featured on macOS 26 anyway, so the appex builds and
 declares `LSMinimumSystemVersion`/`MACOSX_DEPLOYMENT_TARGET` 27.0
-while the `container-mount` plugin binary stays at 26.0 ([#27]). The
-`FSVolumeDataCacheHandler` cache protocols come with inotify
-invalidation ([#8]).
+while the `container-mount` plugin binary stays at 26.0 ([#27]).
+`FSVolumeDataCacheHandler` is adopted too: opens grant
+read-cache/write-through coherency (never write-back), and server
+inotify events (`CAP_EVENTS`) become `setCacheStateForItem`
+invalidations — `Invalidate` also purges a directory's name cache,
+`Revoke` starts reclamation ([#8]).
 
 **macOS 27 dropped `FSVolumeOperations` from FSKit's image** — the
 deprecated predecessor of `FSVolumeHandler`; the module once
@@ -469,15 +472,16 @@ To land in [security.md](security.md) with the code:
 
 ## Phases
 
-| Phase | Scope                                                         | Exit criteria                              |
-| ----- | ------------------------------------------------------------- | ------------------------------------------ |
-| 0     | this document; option parsing and symlink modes in the lib    | unit tests                                 |
-| 1     | bindings, volume, agent, ad-hoc bundle, `fskit install`       | `ls -R` over a mounted alpine container    |
-| 1     | remaining checks: live mount options; `-o suid` ([#28])       | live-mount checks pass                     |
-| 2     | writes: create, mkdir, rename, remove, setattr, links, xattrs ([#29]) | Finder copy in and out, `git clone` inside |
-| 3     | `attach`/`detach`/`list` ([#20])                              | `container mount web ~/mnt`                |
+| Phase | Scope                                                                  | Exit criteria                              |
+| ----- | ---------------------------------------------------------------------- | ------------------------------------------ |
+| 0     | this document; option parsing and symlink modes in the lib             | unit tests                                 |
+| 1     | bindings, volume, agent, ad-hoc bundle, `fskit install`                | `ls -R` over a mounted alpine container    |
+| 1     | remaining checks: live mount options; `-o suid` ([#28])                | live-mount checks pass                     |
+| 2     | writes: create, mkdir, rename, remove, setattr, links, xattrs ([#29])  | Finder copy in and out, `git clone` inside |
+| 3     | `attach`/`detach`/`list` ([#20])                                       | `container mount web ~/mnt`                |
 | 4     | Developer ID signing, `.pkg` payload, notices, team pin ([#30], [#31]) | release gate with the app in the payload   |
-| later | cache invalidation ([#8]), reconnect ([#32])                    | guest edits show without remount           |
+| 5     | inotify events -> `FSVolumeDataCacheHandler` ([#8])                    | guest edits show without remount           |
+| later | reconnect ([#32])                                                      | TBD                                        |
 
 ## Open questions
 

@@ -18,6 +18,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::ptr::null_mut;
+use std::sync::atomic::AtomicIsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use block2::DynBlock;
@@ -27,6 +28,7 @@ use objc2::{AnyThread, ClassType, DefinedClass, Message, define_class, ffi, msg_
 use objc2_foundation::{NSArray, NSData, NSError, NSInteger, NSObject, NSString, NSUUID};
 
 use super::agent;
+use super::filesystem::log;
 use super::options::{Options, Owners, Xattrs};
 use super::present::{FileIds, OwnerMap, ROOT_FILE_ID, xattr_to_guest, xattr_to_host};
 use super::sys::*;
@@ -35,7 +37,8 @@ use crate::client::{Client, Error as ClientError};
 use crate::connect::Stream;
 use crate::mode;
 use crate::proto::{
-    Attr, CAP_DIR_SYNC, CAP_XATTR, FileHandle, FileKind, MAX_IO, OpenFlags, SetAttr, Time, TimeSet,
+    Attr, CAP_DIR_SYNC, CAP_EVENTS, CAP_XATTR, Event, FileHandle, FileKind, Invalidate, MAX_IO,
+    OpenFlags, SetAttr, Time, TimeSet,
 };
 use crate::symlink::{self, Share};
 
@@ -66,11 +69,16 @@ fn errno(e: &ClientError) -> Retained<NSError> {
 struct Open {
     fh: Option<FileHandle>,
     write: bool,
+    /// The server placed an inotify watch on this open — events can
+    /// invalidate what the kernel caches (`Reply::Opened.watched`).
+    watched: bool,
 }
 
 pub struct ItemState {
     entry: Arc<Entry>,
     open: Mutex<Open>,
+    /// The coherency type the kernel was last granted (`FSVolumeDataCacheHandler`).
+    coherency: AtomicIsize,
 }
 
 define_class!(
@@ -87,6 +95,7 @@ impl Item {
         let this = Item::alloc().set_ivars(ItemState {
             entry: Arc::clone(entry),
             open: Mutex::new(Open::default()),
+            coherency: AtomicIsize::new(FSKernelCacheCoherencyType::NoCache.0),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -248,7 +257,7 @@ impl Live {
         {
             return Ok(fh);
         }
-        let fh = self.client.open(
+        let (fh, watched) = self.client.open(
             it.entry().node,
             OpenFlags {
                 read: true,
@@ -256,6 +265,7 @@ impl Live {
                 ..OpenFlags::default()
             },
         )?;
+        open.watched = watched;
         if let Some(old) = open.fh.replace(fh) {
             let _ = self.client.release(old);
         }
@@ -291,6 +301,24 @@ impl State {
     /// The connected state; `EIO` until `activate` completes.
     fn live(&self) -> Result<&Live, Retained<NSError>> {
         self.live.get().ok_or_else(|| posix_error(libc::EIO))
+    }
+
+    /// The coherency type an `open`/`upgrade` should grant: nothing
+    /// without `CAP_EVENTS` and a placed watch (`watched` — the only
+    /// nodes events can invalidate), write-through on writable opens,
+    /// read-caching otherwise. Never write-back — a guest-side change
+    /// mustn't strand dirty host pages.
+    fn grant(&self, write: bool, watched: bool) -> FSKernelCacheCoherencyType {
+        match self.live.get() {
+            Some(s) if watched && s.client.caps() & CAP_EVENTS != 0 => {
+                if write {
+                    FSKernelCacheCoherencyType::WriteThrough
+                } else {
+                    FSKernelCacheCoherencyType::ReadCache
+                }
+            }
+            _ => FSKernelCacheCoherencyType::NoCache,
+        }
     }
 
     /// `activate`: parse the task options (which macOS 27 delivers
@@ -490,14 +518,26 @@ define_class!(
             reply: &DynBlock<dyn Fn(*mut FSActivateResult, *mut NSError)>,
         ) {
             match self.ivars().activate(options) {
-                Ok(it) => reply.call((
-                    Retained::as_ptr(&FSActivateResult::initWithRootItem(
-                        FSActivateResult::alloc(),
-                        &it,
-                    ))
-                    .cast_mut(),
-                    null_mut(),
-                )),
+                Ok(it) => {
+                    if let Ok(s) = self.ivars().live()
+                        && s.client.caps() & CAP_EVENTS != 0
+                    {
+                        // SAFETY: a volume lives for the mount's
+                        // lifetime, which outlives the client it owns.
+                        let this = unsafe { Retained::retain(self as *const _ as *mut Volume) };
+                        if let Some(this) = this {
+                            s.client.set_event_handler(move |ev| this.on_event(ev));
+                        }
+                    }
+                    reply.call((
+                        Retained::as_ptr(&FSActivateResult::initWithRootItem(
+                            FSActivateResult::alloc(),
+                            &it,
+                        ))
+                        .cast_mut(),
+                        null_mut(),
+                    ));
+                }
                 Err(e) => {
                     reply.call((null_mut(), err_ptr(&e)));
                     // A failed activate leaves the resource "busy" in
@@ -1089,6 +1129,96 @@ define_class!(
         }
     }
 
+    unsafe impl FSVolumeDataCacheHandler for Volume {
+        #[unsafe(method(openItem:modes:cacheMode:context:replyHandler:))]
+        fn cache_open(
+            &self,
+            it: &FSItem,
+            modes: FSVolumeOpenModes,
+            _cache_mode: FSDataCacheMode,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSOpenItemResult, *mut NSError)>,
+        ) {
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let granted = |it: &Item, c: FSKernelCacheCoherencyType| {
+                it.ivars()
+                    .coherency
+                    .store(c.0, std::sync::atomic::Ordering::Relaxed);
+                match FSOpenItemResult::initWithGrantedCoherency(FSOpenItemResult::alloc(), c) {
+                    Some(r) => reply.call((Retained::as_ptr(&r).cast_mut(), null_mut())),
+                    None => fail(posix_error(libc::EIO)),
+                }
+            };
+            let Ok(s) = self.ivars().live() else {
+                return fail(posix_error(libc::EIO));
+            };
+            let Some(it) = item(it) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            let write = modes.0 & FSVolumeOpenModes::Write.0 != 0;
+            if write && let Err(e) = s.read_only() {
+                return fail(e);
+            }
+            // Non-files never carry a data cache.
+            if it.entry().kind != FileKind::File {
+                return granted(it, FSKernelCacheCoherencyType::NoCache);
+            }
+            match s.handle(it, write) {
+                Ok(_) => {
+                    let watched = it.ivars().open.lock().map(|o| o.watched).unwrap_or(false);
+                    granted(it, self.ivars().grant(write, watched));
+                }
+                Err(e) => fail(errno(&e)),
+            }
+        }
+
+        #[unsafe(method(closeItem:context:replyHandler:))]
+        fn cache_close(&self, it: &FSItem, _context: &FSContext, reply: &DynBlock<dyn Fn()>) {
+            if let Some(it) = item(it) {
+                let open =
+                    std::mem::take(&mut *it.ivars().open.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some(fh) = open.fh
+                    && let Ok(s) = self.ivars().live()
+                {
+                    let _ = s.client.release(fh);
+                }
+                it.ivars().coherency.store(
+                    FSKernelCacheCoherencyType::NoCache.0,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            reply.call(());
+        }
+
+        #[unsafe(method(upgradeItem:cacheMode:context:replyHandler:))]
+        fn cache_upgrade(
+            &self,
+            it: &FSItem,
+            _cache_mode: FSDataCacheMode,
+            _context: &FSContext,
+            reply: &DynBlock<dyn Fn(*mut FSUpgradeItemResult, *mut NSError)>,
+        ) {
+            let fail = |e: Retained<NSError>| reply.call((null_mut(), err_ptr(&e)));
+            let Some(it) = item(it) else {
+                return fail(posix_error(libc::EINVAL));
+            };
+            let (write, watched) = it
+                .ivars()
+                .open
+                .lock()
+                .map(|o| (o.write, o.watched))
+                .unwrap_or((false, false));
+            let c = self.ivars().grant(write, watched);
+            it.ivars()
+                .coherency
+                .store(c.0, std::sync::atomic::Ordering::Relaxed);
+            match FSUpgradeItemResult::initWithGrantedCoherency(FSUpgradeItemResult::alloc(), c) {
+                Some(r) => reply.call((Retained::as_ptr(&r).cast_mut(), null_mut())),
+                None => fail(posix_error(libc::EIO)),
+            }
+        }
+    }
+
     unsafe impl FSVolumeOpenCloseHandler for Volume {
         #[unsafe(method(openItem:withModes:context:replyHandler:))]
         fn open_item(
@@ -1380,6 +1510,11 @@ define_class!(
     }
 );
 
+// FSKit already calls every method on arbitrary queues; the client's
+// event reader is just one more. `Retained<Volume>` can move to it.
+unsafe impl Send for Volume {}
+unsafe impl Sync for Volume {}
+
 impl Volume {
     /// A pending volume: the session connects at `activate`, where
     /// macOS 27 delivers the task options.
@@ -1399,5 +1534,37 @@ impl Volume {
     /// `loadResource` replace a volume that never went live.
     pub fn is_live(&self) -> bool {
         self.ivars().live.get().is_some()
+    }
+
+    /// A server-pushed `Invalidate` becomes a kernel cache state
+    /// change on the item it names: `Invalidate` drops cached
+    /// data/attributes and a directory's name cache, `Revoke` does
+    /// that and starts reclamation for a gone item. Downgrading to
+    /// `NoCache` is safe — the next open re-negotiates.
+    fn on_event(&self, ev: &Event) {
+        let Event::Invalidate { node, what } = ev;
+        let Ok(s) = self.ivars().live() else {
+            return;
+        };
+        let Some(it) = s.tree.by_node(*node) else {
+            return;
+        };
+        let action = match what {
+            Invalidate::Gone => FSKernelCacheCoherencyAction::Revoke,
+            _ => FSKernelCacheCoherencyAction::Invalidate,
+        };
+        let fsitem: &FSItem = unsafe { &*(Retained::as_ptr(&it) as *const FSItem) };
+        // SAFETY: `self` is an `FSVolume`.
+        let vol: &FSVolume = unsafe { &*(self as *const _ as *const FSVolume) };
+        let e = vol.set_cache_state(
+            fsitem,
+            FSDataCacheMode::ReadWriteWithCache,
+            FSKernelCacheCoherencyType::NoCache,
+            action,
+        );
+        if !e.is_null() {
+            let e = unsafe { &*e };
+            log(&format!("setCacheState for a {what:?} event failed: {e}"));
+        }
     }
 }

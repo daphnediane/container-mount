@@ -140,10 +140,14 @@ pub struct Resolved {
 
 /// An authenticated container-mount session. Thread-safe: requests from any
 /// thread are pipelined over the one connection.
+/// A [`Client::set_event_handler`] callback.
+type EventHandler = Box<dyn Fn(&Event) + Send>;
+
 pub struct Client {
     stream: Stream,
     writer: Mutex<Stream>,
     pending: Arc<Mutex<Pending>>,
+    events: Arc<Mutex<Option<EventHandler>>>,
     next_id: AtomicU64,
     root: Attr,
     caps: u64,
@@ -195,8 +199,10 @@ impl Client {
         stream.set_read_timeout(None)?;
 
         let pending = Arc::new(Mutex::new(Pending::default()));
+        let events = Arc::new(Mutex::new(None::<EventHandler>));
         let mut reader = stream.try_clone()?;
         let p = Arc::clone(&pending);
+        let e = Arc::clone(&events);
         thread::spawn(move || {
             while let Ok(msg) = read_frame::<_, ServerMsg>(&mut reader) {
                 match msg {
@@ -208,7 +214,13 @@ impl Client {
                             let _ = w.send(r.result);
                         }
                     }
-                    ServerMsg::Event(_) => {}
+                    ServerMsg::Event(ev) => {
+                        if let Ok(e) = e.lock()
+                            && let Some(h) = e.as_ref()
+                        {
+                            h(&ev);
+                        }
+                    }
                 }
             }
             if let Ok(mut p) = p.lock() {
@@ -220,10 +232,20 @@ impl Client {
             writer: Mutex::new(stream.try_clone()?),
             stream,
             pending,
+            events,
             next_id: AtomicU64::new(1),
             root: auth.root,
             caps: auth.caps,
         })
+    }
+
+    /// `f` gets every server-pushed [`Event`] (a session with
+    /// `CAP_EVENTS`). Runs on the reply-reader thread — cheap work
+    /// only, or replies wait.
+    pub fn set_event_handler(&self, f: impl Fn(&Event) + Send + 'static) {
+        if let Ok(mut e) = self.events.lock() {
+            *e = Some(Box::new(f));
+        }
     }
 
     #[must_use]
@@ -358,9 +380,9 @@ impl Client {
         }
     }
 
-    pub fn open(&self, node: NodeId, flags: OpenFlags) -> Result<FileHandle> {
+    pub fn open(&self, node: NodeId, flags: OpenFlags) -> Result<(FileHandle, bool)> {
         match self.call(Op::Open { node, flags })? {
-            Reply::Opened { fh } => Ok(fh),
+            Reply::Opened { fh, watched } => Ok((fh, watched)),
             r => Err(unexpected(&r)),
         }
     }

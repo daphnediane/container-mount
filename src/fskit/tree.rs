@@ -240,6 +240,13 @@ impl<H: Clone> Tree<H> {
         Some(h.clone())
     }
 
+    /// The handle filed under `Key::Node(node)` — cache-invalidation
+    /// events name nodes, and (like lookup) this stays a borrow:
+    /// symlinks keyed by name are invisible to it.
+    pub fn by_node(&self, node: NodeId) -> Option<H> {
+        self.items().get(&Key::Node(node)).map(|(_, h)| h.clone())
+    }
+
     /// FSKit is done with `entry`: drop it and return how many lookups
     /// to `Forget`.
     pub fn reclaim(&self, entry: &Arc<Entry>) -> u64 {

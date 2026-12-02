@@ -205,11 +205,14 @@ it goes through `libc::syscall` when it lands; a later capability.
 enum. The host maps them to Darwin numbers, which differ (`ENOTEMPTY`
 39 vs 66, `ELOOP` 40 vs 62, …); unknown values become `EIO`.
 
-**Events (planned).** The server places inotify watches on
-directories the client has read and files it has open, and pushes
-`Event::Invalidate { node, what: Attr | Data | Entries | Gone }`. On
-inotify exhaustion (`max_user_watches`) it says so once and the host
-falls back to short TTL caching.
+**Events.** A server that can place inotify watches advertises
+`CAP_EVENTS` and pushes `Event::Invalidate { node, what: Attr | Data |
+Entries | Gone }`: watches land on directories the client has
+`readdir`'d (entries) and files it has opened (data), both carry
+attribute changes, and delete/move-self/unmount yield `Gone`. A watch
+dies on `Forget`, on its own `Gone`, or with the session's inotify
+fd. Watch-placement failures (e.g. `max_user_watches`) are silent —
+the node simply reports no events and the host's entries age out.
 
 **For the FSKit front-end.** The optional ops exist to serve macOS:
 `clonefile`/Finder copy → `Copy`, `SEEK_DATA`/`SEEK_HOLE` and

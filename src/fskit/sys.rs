@@ -342,6 +342,17 @@ impl FSVolume {
             id: &FSVolumeIdentifier,
             name: &FSFileName,
         ) -> Retained<Self>;
+        /// Change an item's kernel cache state (`nil` on success).
+        /// `FSVolumeDataCacheHandler` volumes only; returns ENOTSUP
+        /// otherwise.
+        #[unsafe(method(setCacheStateForItem:cacheMode:coherencyType:coherencyAction:))]
+        pub fn set_cache_state(
+            &self,
+            item: &FSItem,
+            mode: FSDataCacheMode,
+            coherency: FSKernelCacheCoherencyType,
+            action: FSKernelCacheCoherencyAction,
+        ) -> *mut NSError;
     );
 }
 
@@ -379,6 +390,67 @@ extern_protocol!(
 extern_protocol!(
     pub unsafe trait FSVolumeXattrHandler: NSObjectProtocol {}
 );
+
+extern_protocol!(
+    pub unsafe trait FSVolumeDataCacheHandler: NSObjectProtocol {}
+);
+
+ns_enum!(FSDataCacheMode(NSInteger) {
+    None_ = 0,
+    ReadWithCache = 1,
+    ReadWriteWithCache = 2,
+});
+
+ns_enum!(FSKernelCacheCoherencyType(NSInteger) {
+    NoCache = 0,
+    ReadCache = 1,
+    WriteThrough = 2,
+    WriteBack = 3,
+});
+
+ns_enum!(FSKernelCacheCoherencyAction(NSInteger) {
+    Push = 0,
+    PushInvalidate = 1,
+    Invalidate = 2,
+    Update = 3,
+    Revoke = 4,
+});
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSOpenItemResult;
+);
+
+impl FSOpenItemResult {
+    extern_methods!(
+        #[unsafe(method(new))]
+        pub fn new() -> Retained<Self>;
+        #[unsafe(method(initWithGrantedCoherency:))]
+        pub fn initWithGrantedCoherency(
+            this: Allocated<Self>,
+            granted: FSKernelCacheCoherencyType,
+        ) -> Option<Retained<Self>>;
+    );
+}
+
+extern_class!(
+    #[unsafe(super(FSVolumeHandlerResult, NSObject))]
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct FSUpgradeItemResult;
+);
+
+impl FSUpgradeItemResult {
+    extern_methods!(
+        #[unsafe(method(new))]
+        pub fn new() -> Retained<Self>;
+        #[unsafe(method(initWithGrantedCoherency:))]
+        pub fn initWithGrantedCoherency(
+            this: Allocated<Self>,
+            granted: FSKernelCacheCoherencyType,
+        ) -> Option<Retained<Self>>;
+    );
+}
 
 extern_class!(
     #[unsafe(super(NSObject))]
