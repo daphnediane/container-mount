@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTD/PropertyList-1.0.dtd">
+<!-- The app's main executable (`container mount attach` with no DIR)
+     calls FSClient.mountSingleVolume, which requires the fskit.mount
+     entitlement on the caller. It's a restricted entitlement: only a
+     provisioning-profile build can carry it (an ad-hoc binary with it
+     is killed at launch), so build-fskit.sh applies this file only in
+     profile mode. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.fskit.mount</key>
+	<true/>
+</dict>
+</plist>

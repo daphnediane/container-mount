@@ -29,7 +29,19 @@ and audited against the commit log.
   modes, `rdonly`, option rejection, `suid`, and the write ops
   (create, rename, remove, links, xattrs); on macOS 27 `name=` is not
   yet honored, since mount options arrive after the volume name is
-  fixed. `attach`/`detach` and the signed `.pkg` come later ([#7]).
+  fixed. The signed `.pkg` comes later ([#7]).
+
+- **`container mount attach` / `detach` / `list` ([#20]):** the plugin
+  attaches a running container as a real volume — `container mount
+  TARGET [DIR]` (or the explicit `attach`) mounts at DIR via
+  `mount -F`; `container umount` and `detach [-a]` unmount, and `list
+  [--format json]` reports attached mounts. `attach` defaults to
+  `nobrowse` so Finder doesn't index guest files; `--browse` lifts it
+  and `-o` passes module options through. With no DIR, attach asks
+  FSKit to mount under `/Volumes` itself (`FSClient`, macOS 27) —
+  that path needs a profile-signed binary carrying the restricted
+  `fskit.mount` entitlement ([#30]). `container-mount fskit settings`
+  opens the File System Extensions pane.
 
 ### Changed
 

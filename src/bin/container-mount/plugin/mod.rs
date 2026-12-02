@@ -20,6 +20,7 @@ mod engine;
 #[cfg(feature = "fskit")]
 pub mod fskit;
 pub mod install;
+mod mountfs;
 mod upstream;
 
 use std::collections::HashMap;
@@ -61,8 +62,14 @@ const SERVER_IDLE_SECS: &str = "30";
 
 const USAGE: &str = "\
 usage: container mount [--dev] COMMAND [OPTIONS] [--] ARGS...
-       container mount [OPTIONS] [--] TARGET [DIR]   (attach; not yet)
+       container mount [OPTIONS] [--] TARGET [DIR]   (attach)
 
+  attach [-r|--read-only] [--browse] [-o OPT,…] TARGET [DIR]
+                                 mount a container's filesystem —
+                                 at DIR, or under /Volumes when DIR
+                                 is omitted (macOS 27)
+  detach [-a|--all] TARGET|DIR   unmount an attached volume
+                                 (also `container umount`)
   ls [-l] TARGET[:PATH]          list a guest directory
   stat [-L] TARGET:PATH          one entry's attributes
   cat TARGET:PATH...             guest files to stdout
@@ -87,15 +94,17 @@ usage: container mount [--dev] COMMAND [OPTIONS] [--] ARGS...
   --version [--format json]      plugin, interface, and protocol versions
   --dev                          dev seams: CONTAINER_CLI, in-tree servers
 
-  Reserved for later: attach detach inspect prune snapshot mv rm mkdir
-  rmdir ln touch chmod chown xattr du df find sync export import edit
-  open events prepare.";
+  Reserved for later: inspect prune snapshot mv rm mkdir rmdir ln
+  touch chmod chown xattr du df find sync export import edit open
+  events prepare.";
 
 /// Entry point for plugin mode. `args` excludes the program name.
 pub fn run(args: &[String]) -> Result<()> {
-    // `container` may pass the subcommand name as argv[1].
+    // `container` may pass the subcommand name as argv[1]; the `umount`
+    // plugin name maps the whole line to `detach`.
     let mut args = match args.first() {
         Some(a) if a == "mount" => &args[1..],
+        Some(a) if a == "umount" => return detach(&args[1..]),
         _ => args,
     };
     let mut dev = false;
@@ -115,14 +124,14 @@ pub fn run(args: &[String]) -> Result<()> {
         return list(&[]);
     };
     if first == "--" {
-        return attach(&args[1..]);
+        return attach(dev, &args[1..]);
     }
     match cli::classify(first) {
         Word::Verb => verb(dev, first, &args[1..]),
         Word::Reserved => bail!("`container mount {first}` is not implemented yet"),
-        Word::Target if first.starts_with('-') => attach(args),
+        Word::Target if first.starts_with('-') => attach(dev, args),
         Word::Target => match cli::near_verbs(first).as_slice() {
-            [] => attach(args),
+            [] => attach(dev, args),
             near => bail!(
                 "unknown command `{first}` — did you mean {}? \
                  (`container mount -- {first}` attaches a container by that name)",
@@ -137,6 +146,8 @@ pub fn run(args: &[String]) -> Result<()> {
 
 fn verb(dev: bool, name: &str, args: &[String]) -> Result<()> {
     match name {
+        "attach" => attach(dev, args),
+        "detach" => detach(args),
         "ls" => ls(dev, args),
         "stat" => stat(dev, args),
         "cat" => cat(dev, args),
@@ -150,12 +161,109 @@ fn verb(dev: bool, name: &str, args: &[String]) -> Result<()> {
     }
 }
 
-/// The implied (or, later, explicit) `attach`.
-fn attach(_args: &[String]) -> Result<()> {
-    bail!(
-        "attaching a mount point needs the FSKit front end, which isn't here yet — \
-         `container mount ls|cat|copy TARGET:PATH` work today"
-    )
+/// The implied (or explicit) `attach`: mount `container-mount://TARGET`
+/// as a macOS volume through the FSKit module.
+///
+/// With DIR, `mount -F` puts the volume on that directory; without it,
+/// the system mounts under `/Volumes` itself (`FSClient`,
+/// macOS 27). `nobrowse` is the default — Finder does not index guest
+/// files — and `--browse` lifts it.
+fn attach(_dev: bool, args: &[String]) -> Result<()> {
+    let mut opts: Vec<String> = Vec::new();
+    let mut browse = false;
+    let mut pos: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--" => {
+                pos.extend(it.cloned());
+                break;
+            }
+            "-r" | "--read-only" => opts.push("rdonly".into()),
+            "--browse" => browse = true,
+            "-u" | "--user" => {
+                let v = it.next().context("--user needs a value")?;
+                opts.push(format!("user={v}"));
+            }
+            "-o" => {
+                let v = it.next().context("-o needs an option list")?;
+                opts.extend(v.split(',').filter(|o| !o.is_empty()).map(str::to_owned));
+            }
+            o if o.starts_with("-o") && o.len() > 2 => {
+                opts.extend(
+                    o[2..]
+                        .split(',')
+                        .filter(|o| !o.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+            f if f.starts_with('-') && f.len() > 1 => bail!("unknown option `{f}`"),
+            _ => pos.push(a.clone()),
+        }
+    }
+    let [target, dir @ ..] = pos.as_slice() else {
+        bail!("usage: container mount attach [--read-only] [--browse] [-o OPT…] [--] TARGET [DIR]");
+    };
+    if target.is_empty() || target.contains(['/', ':', '@']) {
+        bail!("`{target}` is not a container name");
+    }
+    if !browse {
+        opts.insert(0, "nobrowse".into());
+    }
+    match dir {
+        [] => {
+            let path = mountfs::mount_volumes(target, &opts)?;
+            println!("{}", path.display());
+        }
+        [dir] => {
+            mountfs::mount_at(target, Path::new(dir), &opts)?;
+            println!("{dir}");
+        }
+        _ => bail!("attach mounts one volume at a time"),
+    }
+    Ok(())
+}
+
+/// `detach [-a|--all] TARGET|DIR` — unmount an attached volume
+/// (`container umount` maps here).
+fn detach(args: &[String]) -> Result<()> {
+    let o = options(args, &["-a", "--all"])?;
+    let mounts = mountfs::mounts()?;
+    if o.set.contains(&"-a") || o.set.contains(&"--all") {
+        if !o.args.is_empty() {
+            bail!("`detach -a` takes no TARGET");
+        }
+        if mounts.is_empty() {
+            eprintln!("no mounts attached");
+        }
+        for m in &mounts {
+            umount(&m.dir)?;
+        }
+        return Ok(());
+    }
+    let [word] = o.args.as_slice() else {
+        bail!("usage: container mount detach [-a|--all] [--] TARGET|DIR");
+    };
+    let m = mounts
+        .iter()
+        .find(|m| m.target == *word || m.dir == *word)
+        .with_context(|| format!("no attached mount for `{word}`"));
+    umount(&m?.dir)
+}
+
+/// `umount DIR` — a user mount needs no privilege.
+fn umount(dir: &str) -> Result<()> {
+    let out = std::process::Command::new("/sbin/umount")
+        .arg(dir)
+        .output()
+        .context("running /sbin/umount")?;
+    if !out.status.success() {
+        bail!(
+            "umount {dir}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn version(args: &[String]) -> Result<()> {
@@ -180,12 +288,34 @@ fn version(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `list [--format json]` — attached mounts. None exist until `attach`
-/// lands with FSKit, so the contract's shape is all there is today.
+/// `list [--format json]` — the attached mounts (`mount`'s
+/// `containermount` rows): TARGET, the mount point, and its options.
 fn list(args: &[String]) -> Result<()> {
+    let mounts = mountfs::mounts()?;
     match args {
-        [] => eprintln!("no mounts attached (attach arrives with the FSKit front end)"),
-        [f, j] if f == "--format" && j == "json" => println!("[]"),
+        [] => {
+            if mounts.is_empty() {
+                eprintln!("no mounts attached");
+            }
+            for m in &mounts {
+                println!("{}\t{}", m.target, m.dir);
+            }
+        }
+        [f, j] if f == "--format" && j == "json" => println!(
+            "{}",
+            serde_json::json!(
+                mounts
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "target": m.target,
+                            "dir": m.dir,
+                            "options": m.options,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            )
+        ),
         _ => bail!("usage: container mount list [--format json]"),
     }
     Ok(())
@@ -491,7 +621,8 @@ fn dial_listening(id: &str, port: u32) -> Result<OwnedFd> {
 
 /// Whether `exe` was invoked as the plugin (`…/bin/mount`).
 pub fn invoked_as_plugin(exe: &Path) -> bool {
-    exe.file_name().is_some_and(|n| n == "mount")
+    exe.file_name()
+        .is_some_and(|n| n == "mount" || n == "umount")
 }
 
 #[cfg(test)]

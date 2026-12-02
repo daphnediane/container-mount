@@ -183,6 +183,14 @@ fi
 codesign --force --sign "$IDENTITY" "$@" \
     --identifier io.github.daphnediane.container-mount.fskit \
     --entitlements "$ENTITLEMENTS" "$C/Extensions/ContainerMount.appex"
+# `container mount attach` with no DIR calls FSClient.mountSingleVolume,
+# which needs fskit.mount. The entitlement is restricted — an ad-hoc
+# signed binary carrying it is killed at launch, so only a profile
+# build applies it; ad-hoc `attach` just reports the missing right.
+APP_ENTS=/dev/null
+[ -n "$PROVISIONING" ] && APP_ENTS=packaging/fskit/App.entitlements
+codesign --force --sign "$IDENTITY" "$@" \
+    --entitlements "$APP_ENTS" "$C/MacOS/ContainerMount"
 codesign --force --sign "$IDENTITY" "$@" "$OUT"
 codesign --verify --deep --strict "$OUT"
 echo "built $OUT ($VERSION)"

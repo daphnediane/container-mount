@@ -15,14 +15,15 @@
 //! later can't capture a container of that name for them.
 
 /// Verbs implemented in this release.
-pub const VERBS: &[&str] = &["cat", "copy", "cp", "help", "list", "ls", "stat"];
+pub const VERBS: &[&str] = &[
+    "attach", "cat", "copy", "cp", "detach", "help", "list", "ls", "stat",
+];
 
 /// Verbs reserved for later — refused with "not implemented yet" instead
 /// of being taken for a TARGET.
 pub const RESERVED: &[&str] = &[
-    "attach", "chmod", "chown", "detach", "df", "du", "edit", "events", "export", "find", "import",
-    "inspect", "ln", "mkdir", "mv", "open", "prepare", "prune", "rm", "rmdir", "snapshot", "sync",
-    "touch", "xattr",
+    "chmod", "chown", "df", "du", "edit", "events", "export", "find", "import", "inspect", "ln",
+    "mkdir", "mv", "open", "prepare", "prune", "rm", "rmdir", "snapshot", "sync", "touch", "xattr",
 ];
 
 /// What the first word names.
@@ -165,7 +166,7 @@ mod tests {
         assert!(VERBS.iter().all(|v| !RESERVED.contains(v)));
         assert!(VERBS.is_sorted() && RESERVED.is_sorted());
         assert_eq!(classify("ls"), Word::Verb);
-        assert_eq!(classify("attach"), Word::Reserved);
+        assert_eq!(classify("attach"), Word::Verb);
         assert_eq!(classify("web"), Word::Target);
     }
 

@@ -42,6 +42,7 @@ usage: container-mount fskit COMMAND   (run from ContainerMount.app)
   install     register this app's FSKit module and its launchd agent
   uninstall   remove both registrations
   status      show what's registered
+  settings    open System Settings at File System Extensions
   agent       the agent itself (started by launchd, not by hand)
 
   Then: mount -F -t containermount [-o OPTIONS] container-mount://TARGET DIR
@@ -54,6 +55,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Some("install") => install(),
         Some("uninstall") => uninstall(),
         Some("status") => status(),
+        Some("settings") => super::mountfs::open_settings(),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
