@@ -6,11 +6,11 @@ dev version in `Cargo.toml`): entries land there as work completes. At
 release time the `-dev` heading is renamed to `## X.Y.Z -- YYYY-MM-DD`
 and audited against the commit log.
 
-## 0.2.0-dev
+## 0.2.0 -- 2026-12-03
 
 ### Added
 
-- **FSKit front end (preview, `fskit` cargo feature):** real mount points
+- **FSKit front end (early alpha, `fskit` cargo feature):** real mount points
   through a pure-Rust FSKit module — `mount -F -t containermount -o
   OPTIONS container-mount://TARGET DIR` — with a launchd agent that
   starts and dials the server, all shipped as one
