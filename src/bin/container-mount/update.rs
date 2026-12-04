@@ -22,7 +22,10 @@
 //! `container-mount-servers-<ver>.tar.gz` asset into the libexec dir so a
 //! `cargo install`/`cargo binstall` user gets guest servers without
 //! building them. It always fetches this binary's own release — client
-//! and servers are lock-step (docs/design/install-layout.md).
+//! and servers are lock-step (docs/design/install-layout.md). A
+//! `packaged` build (the release pkg and tarball) counts the servers
+//! shipped beside it as that fetch's result: when every one is
+//! present and current, it reports them instead of downloading.
 //!
 //! Both archives carry servers as `<triple>/container-mount`, the
 //! layout of `libexec/container-mount/` itself.
@@ -212,6 +215,31 @@ pub fn fetch_servers(args: &[String], dev: bool) -> Result<()> {
         }
     }
     let own = env!("CARGO_PKG_VERSION");
+    let bundled_dest = prefix.is_none();
+    let dest = match prefix {
+        Some(p) => p.join("libexec").join("container-mount"),
+        None => servers::server_dir_for(&current_exe()?).with_context(|| {
+            "this container-mount has no install prefix — pass --prefix DIR \
+             (servers land in DIR/libexec/container-mount)"
+                .to_string()
+        })?,
+    };
+    // The release this binary shipped in already put its servers
+    // here; downloading them again would fetch the same bytes.
+    if cfg!(feature = "packaged")
+        && bundled_dest
+        && let Some(found) = all_current(&dest, own)
+    {
+        for (path, st) in found {
+            println!(
+                "already installed {} ({}, protocol {}) — bundled with this release",
+                path.display(),
+                st.version,
+                st.protocol.unwrap_or(0)
+            );
+        }
+        return Ok(());
+    }
     let (tag, rel) = fetch_release(Some(own), dev).with_context(|| {
         format!("no published release {own} to fetch servers from — `container-mount update` installs a released build")
     })?;
@@ -226,14 +254,6 @@ pub fn fetch_servers(args: &[String], dev: bool) -> Result<()> {
     untar(&tarball, &work)?;
     let unpacked = one_dir(&work)?;
 
-    let dest = match prefix {
-        Some(p) => p.join("libexec").join("container-mount"),
-        None => servers::server_dir_for(&current_exe()?).with_context(|| {
-            "this container-mount has no install prefix — pass --prefix DIR \
-             (servers land in DIR/libexec/container-mount)"
-                .to_string()
-        })?,
-    };
     std::fs::create_dir_all(&dest).with_context(|| format!("cannot create {}", dest.display()))?;
 
     let mut installed = 0;
@@ -260,6 +280,20 @@ pub fn fetch_servers(args: &[String], dev: bool) -> Result<()> {
         bail!("{name} contained no <triple>/container-mount servers");
     }
     Ok(())
+}
+
+/// Every platform's server under `dir`, when each one is present,
+/// stamped with `version`, and wire-compatible with this build — or
+/// `None` if any isn't.
+fn all_current(dir: &Path, version: &str) -> Option<Vec<(PathBuf, servers::Stamp)>> {
+    servers::Platform::ALL
+        .iter()
+        .map(|&platform| {
+            let path = servers::installed_path(dir, platform);
+            let st = servers::stamped(&path).ok()?;
+            (st.version == version && st.compatible()).then_some((path, st))
+        })
+        .collect()
 }
 
 /// Pkg installs update through the signed `.pkg` and Installer.app,
@@ -622,4 +656,56 @@ fn install(exe: &Path, new: &Path, server_bins: &[(servers::Platform, PathBuf)])
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use container_mount::proto;
+
+    fn plant(dir: &Path, platform: servers::Platform, version: &str, wire: &str) {
+        let path = servers::installed_path(dir, platform);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let stamp = format!(
+            "ELF…container-mount-version:{version}:protocol:{}:wire:{wire}\0…",
+            proto::VERSION
+        );
+        std::fs::write(path, stamp).unwrap();
+    }
+
+    #[test]
+    fn test_all_current_needs_every_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        plant(
+            dir.path(),
+            servers::Platform::LinuxArm64,
+            "9.9.9",
+            proto::WIRE_HEX,
+        );
+        assert!(all_current(dir.path(), "9.9.9").is_none());
+        plant(
+            dir.path(),
+            servers::Platform::LinuxAmd64,
+            "9.9.9",
+            proto::WIRE_HEX,
+        );
+        let found = all_current(dir.path(), "9.9.9").unwrap();
+        assert_eq!(found.len(), servers::Platform::ALL.len());
+    }
+
+    #[test]
+    fn test_all_current_rejects_other_version_or_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        for p in servers::Platform::ALL {
+            plant(dir.path(), p, "9.9.9", proto::WIRE_HEX);
+        }
+        assert!(all_current(dir.path(), "9.9.8").is_none());
+        plant(
+            dir.path(),
+            servers::Platform::LinuxAmd64,
+            "9.9.9",
+            "0000000000000000",
+        );
+        assert!(all_current(dir.path(), "9.9.9").is_none());
+    }
 }

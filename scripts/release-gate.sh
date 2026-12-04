@@ -13,8 +13,8 @@ step "cargo clippy (host)"
 cargo clippy --workspace --all-targets -- -D warnings
 
 # The release host binaries are built with the FSKit front end.
-step "cargo clippy (host, --features fskit)"
-cargo clippy --workspace --all-targets --features fskit -- -D warnings
+step "cargo clippy (host, --features fskit,packaged)"
+cargo clippy --workspace --all-targets --features fskit,packaged -- -D warnings
 
 # The Linux-only server code is cfg'd out of the host build.
 for TARGET in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
@@ -29,8 +29,8 @@ cargo test --workspace
 
 # Also registers the module's classes, checking every FSKit protocol
 # method against the framework's own list.
-step "cargo test --workspace --features fskit"
-cargo test --workspace --features fskit
+step "cargo test --workspace --features fskit,packaged"
+cargo test --workspace --features fskit,packaged
 
 # Assembles and ad-hoc signs ContainerMount.app — the same
 # pkg/fskit-app.sh the signed release bundling runs.

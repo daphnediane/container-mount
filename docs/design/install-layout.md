@@ -118,6 +118,12 @@ what the package already has" lands as behavior.
 
 ## The `packaged` feature
 
+Status: the bundled-servers half is implemented (#4, partial) —
+`packaged` exists, release builds set it, and `fetch-servers` into
+the binary's own prefix reports a complete, current bundle instead of
+downloading it. The per-user servers dir, the unwritable-prefix
+fallback, and the uninstall keep/delete prompt are still to come.
+
 A compile-time cargo feature, set by `build-pkg.sh` on the release
 builds — the pkg payload and the binstall/tarball binaries — and off
 for `cargo install`/plain `cargo build`. Compile-time, not runtime

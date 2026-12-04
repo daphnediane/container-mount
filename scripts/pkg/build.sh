@@ -2,7 +2,7 @@
 # Compile the release binaries in DIR — pure build step, nothing
 # copied out (pkg/collect.sh gathers outputs afterward): the two static
 # musl guest servers, then the host client and the FSKit module, both
-# with the `fskit` feature — the client is also ContainerMount.app's
+# with the `fskit` and `packaged` features — the client is also ContainerMount.app's
 # executable (docs/design/fskit.md "The bundle"). Prefers `cargo
 # auditable` for the host binaries so they embed their dep tree
 # (`cargo audit bin` can scan an installed copy — interim until native
@@ -33,7 +33,9 @@ fi
 export CONTAINER_MOUNT_TEAM_ID="${CONTAINER_MOUNT_TEAM_ID:-}"
 # The client runs on 26; the FSKit module adopts the macOS 27
 # FSVolumeHandler API, so it is built — and declared — for 27 only.
-step "$CARGO --release --features fskit (client${CONTAINER_MOUNT_TEAM_ID:+, team $CONTAINER_MOUNT_TEAM_ID})"
-MACOSX_DEPLOYMENT_TARGET=26.0 $CARGO --release --features fskit --bin container-mount
-step "$CARGO --release --features fskit (module)"
-MACOSX_DEPLOYMENT_TARGET=27.0 $CARGO --release --features fskit --bin container-mount-fskit
+step "$CARGO --release --features fskit,packaged (client${CONTAINER_MOUNT_TEAM_ID:+, team $CONTAINER_MOUNT_TEAM_ID})"
+# Same features for both, so the second build reuses the library.
+FEATURES=fskit,packaged
+MACOSX_DEPLOYMENT_TARGET=26.0 $CARGO --release --features $FEATURES --bin container-mount
+step "$CARGO --release --features $FEATURES (module)"
+MACOSX_DEPLOYMENT_TARGET=27.0 $CARGO --release --features $FEATURES --bin container-mount-fskit

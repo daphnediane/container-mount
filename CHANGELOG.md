@@ -66,6 +66,12 @@ and audited against the commit log.
   objc2 crates. Older macOS and unsigned builds install without the
   app.
 
+- **`packaged` release builds (partial [#4]):** the pkg and release
+  tarball binaries know they ship their servers, so `container-mount
+  fetch-servers` reports the bundled servers instead of downloading
+  the same bytes again when every one is present and matches this
+  release. The per-user servers directory is still to come.
+
 ### Changed
 
 - **Default eject on FSKit session loss (#32):** the serving module now
@@ -170,6 +176,7 @@ that differ on the wire apart, with a clear error.
 
 [#2]: https://github.com/daphnediane/container-mount/issues/2
 [#3]: https://github.com/daphnediane/container-mount/issues/3
+[#4]: https://github.com/daphnediane/container-mount/issues/4
 [#7]: https://github.com/daphnediane/container-mount/issues/7
 [#8]: https://github.com/daphnediane/container-mount/issues/8
 [#20]: https://github.com/daphnediane/container-mount/issues/20

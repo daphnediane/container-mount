@@ -64,9 +64,9 @@ Extensions.
 
 Core payload — the per-triple layout of
 [install-layout.md](install-layout.md). Release host builds carry the
-`fskit` feature (the client is also the app's executable). (The
-planned `packaged` and `clap` cargo features, #4 and #5, will be set
-on release builds too.)
+`fskit` feature (the client is also the app's executable) and
+`packaged` (#4: the bundled servers count as already fetched). (The
+planned `clap` feature, #5, will be set on release builds too.)
 
 - `bin/container-mount` — host client/CLI
 - `bin/uninstall-container-mount.sh`, `bin/update-container-mount.sh` — the

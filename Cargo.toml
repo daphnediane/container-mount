@@ -49,6 +49,11 @@ required-features = ["fskit"]
 # macOS only; off by default so the musl server and a plain
 # `cargo install` never compile the Objective-C stack.
 fskit = ["dep:objc2", "dep:block2", "dep:objc2-foundation"]
+# Release builds (scripts/pkg/build.sh): the servers shipped beside the
+# binary are this release's, so `fetch-servers` into its own prefix
+# reports them instead of downloading (docs/design/install-layout.md
+# "The `packaged` feature").
+packaged = []
 
 # Pure-Rust dependencies only: the guest server is linked with rust-lld
 # against Rust's self-contained musl (.cargo/config.toml), with no cross
