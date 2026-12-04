@@ -544,6 +544,13 @@ Answered by the first rebuild (2026-12-01): enabling the module does
 registration and the System Settings switch, so every reinstall needs
 `fskit install` and the toggle again.
 
+Answered by the first notarized pkg (2026-12-03, macOS 27.2.1): Apple's
+notary service accepts the module signed with a Developer ID
+provisioning profile carrying `fskit.fsmodule` (no issues in the
+log), Gatekeeper accepts the stapled pkg, and the installed
+`/Applications` copy registers, enables, and serves mounts with the
+team pins in force.
+
 [#7]: https://github.com/daphnediane/container-mount/issues/7
 [#8]: https://github.com/daphnediane/container-mount/issues/8
 [#20]: https://github.com/daphnediane/container-mount/issues/20

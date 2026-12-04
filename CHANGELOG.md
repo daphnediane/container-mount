@@ -64,7 +64,8 @@ and audited against the commit log.
   uninstaller removes the app (unregistering it for the invoking user
   first), and `THIRD-PARTY-NOTICES.yaml` and the SBOM now cover the
   objc2 crates. Older macOS and unsigned builds install without the
-  app.
+  app. Verified with a notarized test pkg: install, `fskit install`,
+  enable, then mount, read, and write a container.
 
 - **`packaged` release builds (partial [#4]):** the pkg and release
   tarball binaries know they ship their servers, so `container-mount

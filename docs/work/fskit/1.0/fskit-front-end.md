@@ -12,11 +12,14 @@ symlink mode (`guarded`, `shares`, `native`), owners, xattrs, and
 read-only.
 
 Status: phases 0-3 and cache invalidation are done and verified live
-on macOS 27 with a development-signed module. Phase 4 is built: the
-signed `.pkg` ships `ContainerMount.app` to `/Applications` on macOS
-27+ and the module/agent pin each other's team ([#30], [#31]). Left
-for 1.0: a Developer ID provisioning profile, and a notarized pkg
-install verified end to end (`fskit install`, enable, mount).
+on macOS 27 with a development-signed module. Phase 4 is done and
+verified (2026-12-03): the signed `.pkg` ships `ContainerMount.app` to
+`/Applications` on macOS 27+, signed with a Developer ID provisioning
+profile and notarized with the pkg; the module/agent pin each other's
+team ([#30], [#31]). A notarized test pkg installed, registered with
+`container-mount fskit install`, and mounted, read, and wrote an
+alpine container. Left for 1.0: polish found in alpha use; recovery
+policies stay deferred in #32.
 
 [#7]: https://github.com/daphnediane/container-mount/issues/7
 [fskit.md]: ../../../design/fskit.md
