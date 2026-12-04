@@ -49,10 +49,14 @@ CLIENT="target/debug/container-mount"
 
 TAG="cm-plugin-e2e-$$"
 SCRATCH="scratch/$TAG"
-mkdir -p "$SCRATCH/image"
+MNT="$PWD/$SCRATCH/mnt"
+mkdir -p "$SCRATCH/image" "$MNT"
 NAMES=()
 cleanup() {
     [ "$KEEP" = 1 ] && return
+    # A live attach (FSKit module installed) must be gone before the
+    # rm -rf below could walk into the guest through it.
+    umount "$MNT" >/dev/null 2>&1 || true
     for n in "${NAMES[@]}"; do container delete -f "$n" >/dev/null 2>&1 || true; done
     [ "$MACHINE" = 1 ] && container machine delete "$TAG-machine" >/dev/null 2>&1 || true
     container image delete "$TAG-scratch" >/dev/null 2>&1 || true
@@ -207,10 +211,22 @@ err="$(plugin lst "$TAG-alpine:" 2>&1 || true)"
 echo "$err" | grep -q 'did you mean `list` or `ls`' && pass "typo hint" || flunk "typo hint ($err)"
 err="$(plugin rm "$TAG-alpine:/up.txt" 2>&1 || true)"
 echo "$err" | grep -q "not implemented yet" && pass "reserved verb" || flunk "reserved verb ($err)"
+# No DIR: the /Volumes path, which this non-fskit build refuses —
+# proof `ls` was taken as a TARGET, not run as the verb.
 err="$(plugin -- ls 2>&1 || true)"
-echo "$err" | grep -q "FSKit" && pass "-- makes a verb a TARGET" || flunk "-- ($err)"
-err="$(plugin "$TAG-alpine" /tmp/mnt 2>&1 || true)"
-echo "$err" | grep -q "FSKit" && pass "implied attach" || flunk "implied attach ($err)"
+echo "$err" | grep -qi "fskit" && pass "-- makes a verb a TARGET" || flunk "-- ($err)"
+# TARGET DIR implies attach. With the FSKit module installed and
+# enabled it really mounts — check it, then detach; without one the
+# error names FSKit.
+if out="$(plugin "$TAG-alpine" "$MNT" 2>&1)"; then
+    plugin list | grep -qF "$MNT" && [ -f "$MNT/etc/os-release" ] \
+        && pass "implied attach (live mount)" || flunk "implied attach live ($out)"
+    plugin detach "$MNT" >/dev/null 2>&1 && ! mount | grep -qF " on $MNT " \
+        && pass "detach" || flunk "detach"
+else
+    echo "$out" | grep -qi "fskit" && pass "implied attach (no module)" \
+        || flunk "implied attach ($out)"
+fi
 plugin copy a b >/dev/null 2>&1 && flunk "local-to-local accepted" || pass "local-to-local refused"
 [ "$(plugin list --format json)" = "[]" ] && pass "list json" || flunk "list json"
 
