@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Distribution script for the container-mount product archive.
-     @VERSION@ / @COMPONENT@ are filled in by scripts/build-pkg.sh.
-     arm64-only today (the only host build); no macOS floor — unlike
-     container-distro nothing here needs `container`. Revisit both
-     when the FSKit module lands (it will want macOS >= 26). -->
+     @VERSION@ / @COMPONENT@ / @APP_COMPONENT@ are filled in by
+     scripts/pkg/bundle.sh. arm64-only today (the only host build).
+     No overall macOS floor: the CLI, servers, and plugin need nothing
+     newer than `container` does. ContainerMount.app (the FSKit front
+     end) is its own component, installed to /Applications and selected
+     only on macOS 27 and later, where its module can run. The lines
+     between the FSKIT fence comments are dropped from builds without
+     the app (unsigned ones). -->
 <installer-gui-script minSpecVersion="2">
     <title>container-mount</title>
     <organization>io.github.daphnediane</organization>
@@ -12,9 +16,19 @@
     <welcome file="welcome.html" mime-type="text/html"/>
     <license file="licenses.txt" mime-type="text/plain"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
+    <!-- @FSKIT_BEGIN@ -->
+    <script><![CDATA[
+    function fskit_supported() {
+        return system.compareVersions(system.version.ProductVersion, '27.0') >= 0;
+    }
+    ]]></script>
+    <!-- @FSKIT_END@ -->
     <choices-outline>
         <line choice="default">
             <line choice="io.github.daphnediane.container-mount"/>
+            <!-- @FSKIT_BEGIN@ -->
+            <line choice="io.github.daphnediane.container-mount.app"/>
+            <!-- @FSKIT_END@ -->
         </line>
     </choices-outline>
     <choice id="default"/>
@@ -22,4 +36,11 @@
         <pkg-ref id="io.github.daphnediane.container-mount"/>
     </choice>
     <pkg-ref id="io.github.daphnediane.container-mount" version="@VERSION@" onConclusion="none">@COMPONENT@</pkg-ref>
+    <!-- @FSKIT_BEGIN@ -->
+    <choice id="io.github.daphnediane.container-mount.app" title="ContainerMount (FSKit)"
+            visible="false" selected="fskit_supported()" enabled="fskit_supported()">
+        <pkg-ref id="io.github.daphnediane.container-mount.app"/>
+    </choice>
+    <pkg-ref id="io.github.daphnediane.container-mount.app" version="@VERSION@" onConclusion="none">@APP_COMPONENT@</pkg-ref>
+    <!-- @FSKIT_END@ -->
 </installer-gui-script>

@@ -19,7 +19,7 @@ item](../work/packaging/1.0/crates-io-publishing.md).
 
 | Asset                                    | Contents                                                                                                     | Consumer                                   |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------ |
-| `container-mount-<ver>.pkg`              | binary, both musl servers, uninstall/update scripts, license docs under `/usr/local`                         | manual double-click install                |
+| `container-mount-<ver>.pkg`              | binary, both musl servers, uninstall/update scripts, license docs under `/usr/local`; `ContainerMount.app`   | manual double-click install                |
 | `container-mount-servers-<ver>.tar.gz`   | `aarch64-unknown-linux-musl/container-mount` + `x86_64-unknown-linux-musl/container-mount` (per-triple dirs) | `container-mount fetch-servers`            |
 | `container-mount-<triple>-v<ver>.tar.gz` | `container-mount` + the per-triple server dirs + LICENSE/notices                                             | `cargo binstall`, `container-mount update` |
 | `container-mount-<ver>-sbom.cdx.json`    | CycloneDX 1.5 dep inventory                                                                                  | CVE scanners                               |
@@ -34,18 +34,39 @@ plus the API-reported SHA-256 digest checked at download
 
 ## The `.pkg`
 
-Same shape as container-distro's: `pkgbuild` component package wrapped
+Same shape as container-distro's: `pkgbuild` component packages wrapped
 by `productbuild --distribution` (`packaging/Distribution.xml`),
 `hostArchitectures="arm64"`, `rootVolumeOnly`, no install scripts —
 the payload is files only, so the installer adds no code-execution
-surface. Unlike container-distro there's no `container` prerequisite,
-so no minimum-OS gate; that changes if the FSKit module joins the
-payload (it will want macOS ≥ 26).
+surface. Two components:
 
-Payload — the per-triple layout of
-[install-layout.md](install-layout.md). (The planned `packaged` and
-`clap` cargo features, #4 and #5, will be set on release builds; 0.1.0
-has neither.)
+| Component                                 | Installs to     | When                                |
+| ----------------------------------------- | --------------- | ----------------------------------- |
+| `io.github.daphnediane.container-mount`     | `/usr/local`    | always                              |
+| `io.github.daphnediane.container-mount.app` | `/Applications` | signed builds, on macOS 27 or later |
+
+Unlike container-distro there's no `container` prerequisite, so no
+overall minimum-OS gate. The app's choice is selected by a
+`system.compareVersions` check in the distribution script (evaluated by
+Installer, not a script run on the system); on older systems the core
+installs alone. Unsigned builds leave the app out entirely: without a
+provisioning profile its module can't be enabled (see
+[fskit.md](fskit.md)). The app component is marked non-relocatable, so
+Installer writes `/Applications/ContainerMount.app` even when
+LaunchServices knows a development copy elsewhere.
+
+Installing the app registers nothing per user — that would take a
+postinstall script. Each user runs `container-mount fskit install`
+once (it finds `/Applications/ContainerMount.app`, writes the launchd
+agent plist, and registers the module) and turns the module on under
+System Settings → General → Login Items & Extensions → File System
+Extensions.
+
+Core payload — the per-triple layout of
+[install-layout.md](install-layout.md). Release host builds carry the
+`fskit` feature (the client is also the app's executable). (The
+planned `packaged` and `clap` cargo features, #4 and #5, will be set
+on release builds too.)
 
 - `bin/container-mount` — host client/CLI
 - `bin/uninstall-container-mount.sh`, `bin/update-container-mount.sh` — the
@@ -66,10 +87,17 @@ has neither.)
   (#5): `clap_mangen` output staged via `install-man`, like
   container-distro's; not in 0.1.0
 
+App payload: `ContainerMount.app` — the FSKit module (appex, with its
+embedded provisioning profile), the agent (a copy of the client), and
+its own copies of the guest servers in `Contents/Resources`, so the
+three always share a wire fingerprint ([fskit.md](fskit.md#the-agent)).
+
 Upgrades obsolete stale files the same way: Installer removes
 receipt-owned paths the new payload doesn't carry. Uninstall is
-`pkgutil`-receipt-driven (never a hardcoded list) — see the header of
-`packaging/uninstall-container-mount.sh`. container-mount keeps no
+`pkgutil`-receipt-driven (never a hardcoded list) over both receipts —
+see the header of `packaging/uninstall-container-mount.sh`. Before the
+app goes it runs `ContainerMount fskit uninstall` for the invoking
+user, and it refuses while a `containermount` volume is mounted. container-mount keeps no
 per-user state in 0.1.0; the planned per-user servers dir (#4) is the
 first, and uninstall gains a keep/delete-data prompt with it.
 
@@ -107,9 +135,24 @@ scripts/upload-release-artifacts.sh vX.Y.Z  # verifies, uploads, drops -unsigned
 stay on the maintainer's Mac — CI signing is deliberately unwired,
 same as container-distro.
 
+The app needs one more input: a provisioning profile for the App ID
+`io.github.daphnediane.container-mount.fskit` with the FSKit Module
+capability (`FSKIT_PROFILE`, or the newest usable one in Xcode's
+profile folder; `scripts/pkg/fskit-profile.sh` checks it). A signed
+build resolves it before compiling — its team is stamped into the
+binaries as the module/agent pin ([#31]) — and fails without one
+unless `--no-fskit` is given. Notarizing requires a **Developer ID**
+profile issued for `CODESIGN_IDENTITY`'s certificate, so the whole pkg
+has one signer; a development profile only serves `--no-notarize` test
+builds. Notarization covers the app through the pkg (the notary
+service checks nested code), and the ticket is stapled to the pkg.
+`upload-release-artifacts.sh` refuses a pkg without the app component
+or whose app isn't Developer ID signed.
+
 | What         | Identity                                                     | Tool                                          |
 | ------------ | ------------------------------------------------------------ | --------------------------------------------- |
 | host binary  | `Developer ID Application` (hardened runtime, `--timestamp`) | `codesign`                                    |
+| app + module | the FSKit profile's certificate, plus the profile itself     | `codesign` (`scripts/pkg/fskit-app.sh`)       |
 | `.pkg`       | `Developer ID Installer`                                     | `productbuild --sign`                         |
 | tarball      | `Developer ID Application` detached signature (`.sig`)       | `codesign --detached --timestamp`             |
 | tarball      | `GPG_KEY_ID` armored signature (`.asc`, optional)            | `gpg --detach-sign`                           |
@@ -158,3 +201,5 @@ has to span compile + collect.
   the verified tag.
 - Every run re-checks HEAD, version, and tree status before bundling,
   so a checkout that moved mid-build fails before anything is signed.
+
+[#31]: https://github.com/daphnediane/container-mount/issues/31

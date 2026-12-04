@@ -15,9 +15,11 @@
 //! itself, so it verifies its own peer; the agent is out of the data
 //! path from then on.
 //!
-//! Both ends pin each other's code signature. Same-user processes can
-//! already run `container mount`, so the pins are defense in depth, not
-//! the boundary.
+//! Both ends pin each other's code signature: the identifier, plus —
+//! in a build stamped with `CONTAINER_MOUNT_TEAM_ID`, which every
+//! profile-signed build is — an Apple-issued certificate from that
+//! team. Same-user processes can already run `container mount`, so the
+//! pins are defense in depth, not the boundary.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -30,11 +32,43 @@ use block2::RcBlock;
 /// The agent's Mach service (the launchd `MachServices` key).
 pub const SERVICE: &str = "io.github.daphnediane.container-mount.agent";
 
+/// The FSKit module's code-signing identifier.
+pub const MODULE_ID: &str = "io.github.daphnediane.container-mount.fskit";
+
+/// The agent's (the `container-mount` binary's) code-signing identifier.
+pub const AGENT_ID: &str = "io.github.daphnediane.container-mount";
+
+/// The Apple team this build pins its peer to, stamped at build time
+/// from the signing profile (`build.rs` checks its shape). `None` in an
+/// unstamped build — ad-hoc ones, which can't mount anyway.
+pub const TEAM_ID: Option<&str> = match option_env!("CONTAINER_MOUNT_TEAM_ID") {
+    Some(t) if !t.is_empty() => Some(t),
+    _ => None,
+};
+
+/// A code requirement for `identifier`, pinned to `team` when given.
+#[must_use]
+pub fn requirement(identifier: &str, team: Option<&str>) -> String {
+    match team {
+        Some(team) => format!(
+            "identifier \"{identifier}\" and anchor apple generic \
+             and certificate leaf[subject.OU] = \"{team}\""
+        ),
+        None => format!("identifier \"{identifier}\""),
+    }
+}
+
 /// What the agent requires of a client: the FSKit module.
-pub const MODULE_REQUIREMENT: &str = "identifier \"io.github.daphnediane.container-mount.fskit\"";
+#[must_use]
+pub fn module_requirement() -> String {
+    requirement(MODULE_ID, TEAM_ID)
+}
 
 /// What the module requires of the agent: the `container-mount` binary.
-pub const AGENT_REQUIREMENT: &str = "identifier \"io.github.daphnediane.container-mount\"";
+#[must_use]
+pub fn agent_requirement() -> String {
+    requirement(AGENT_ID, TEAM_ID)
+}
 
 /// How long the agent lingers after its last request.
 const IDLE: Duration = Duration::from_secs(60);
@@ -141,7 +175,7 @@ unsafe fn set_string(dict: Xpc, key: &CStr, value: &str) -> Result<(), String> {
 /// agent has started and dialed a server, a few seconds at most.
 pub fn request(req: &Request) -> Result<Granted, String> {
     let service = cstring(SERVICE)?;
-    let pin = cstring(AGENT_REQUIREMENT)?;
+    let pin = cstring(&agent_requirement())?;
     let ignore = RcBlock::new(|_event: Xpc| {});
     unsafe {
         let conn = Obj(xpc_connection_create_mach_service(
@@ -309,4 +343,32 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_requirement_pins_team_with_apple_anchor() {
+        assert_eq!(
+            requirement(MODULE_ID, Some("ABCDE12345")),
+            "identifier \"io.github.daphnediane.container-mount.fskit\" and anchor apple generic \
+             and certificate leaf[subject.OU] = \"ABCDE12345\""
+        );
+    }
+
+    #[test]
+    fn test_requirement_without_team_is_identifier_only() {
+        assert_eq!(
+            requirement(AGENT_ID, None),
+            "identifier \"io.github.daphnediane.container-mount\""
+        );
+    }
+
+    #[test]
+    fn test_requirements_follow_the_build_stamp() {
+        assert_eq!(module_requirement(), requirement(MODULE_ID, TEAM_ID));
+        assert_eq!(agent_requirement(), requirement(AGENT_ID, TEAM_ID));
+    }
 }

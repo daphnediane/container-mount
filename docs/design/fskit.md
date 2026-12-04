@@ -163,10 +163,17 @@ dial) behind an XPC listener (`src/fskit/agent.rs`,
 - **Peer checks, both ways:** the agent requires `identifier
   "io.github.daphnediane.container-mount.fskit"` of every incoming
   connection, and the module requires `identifier
-  "io.github.daphnediane.container-mount"` of the agent. A Developer ID
-  build should add `anchor apple generic` and our team. These are
-  defense in depth: any same-user process can already run `container
-  mount`, the same reach as `container exec`.
+  "io.github.daphnediane.container-mount"` of the agent. A build
+  stamped with `CONTAINER_MOUNT_TEAM_ID` adds `anchor apple generic
+  and certificate leaf[subject.OU] = "<team>"` to both ([#31]). The
+  team comes from the build, not the source: `build-fskit.sh` and the
+  release pipeline set it from the provisioning profile, so a fork
+  signing with its own team pins its own. An ad-hoc build is
+  unstamped and pins the identifier only; it can't be enabled, so
+  nothing relies on that weaker pin. `ContainerMount fskit
+  requirements` prints both. These are defense in depth: any
+  same-user process can already run `container mount`, the same reach
+  as `container exec`.
 - **Idle exit** a minute after its last request; launchd starts it
   again on the next lookup.
 
@@ -185,15 +192,28 @@ ContainerMount.app/Contents/
 
 Server discovery (`src/servers.rs`) maps an executable in
 `X.app/Contents/MacOS/` to `X.app/Contents/Resources/container-mount/`.
-Templates and entitlements live in `packaging/fskit/`. Signing is
-inside-out (module with its sandbox entitlements, then the app).
-The profile (`--profile`, or the newest usable one in Xcode's profile
-folder, Developer ID before development) is checked to name the
-module's App ID, grant `fskit.fsmodule`, be unexpired, and carry a
-certificate with a keychain identity; it's embedded as the module's
-`embedded.provisionprofile`, its App ID and team entitlements are
-added, and the bundle is signed with that certificate (hardened
-runtime). `--adhoc` builds can't be enabled.
+Templates and entitlements live in `packaging/fskit/`. Two helpers
+shared with the release pipeline do the work: `scripts/pkg/fskit-profile.sh`
+picks the profile (`--profile`, or the newest usable one in Xcode's
+profile folder, Developer ID before development) and checks that it
+names the module's App ID, grants `fskit.fsmodule`, is unexpired, and
+carries a certificate with a keychain identity; `scripts/pkg/fskit-app.sh`
+assembles the bundle from built binaries and signs it inside-out
+(module with its sandbox entitlements, then the app). The profile is
+embedded as the module's `embedded.provisionprofile`, its App ID and
+team entitlements are added, and the bundle is signed with that
+certificate (hardened runtime, secure timestamp); the script then
+checks both signatures against the team pin ([#31]) and that the
+binaries were built to enforce it. `--adhoc` builds can't be enabled.
+
+**Release packaging ([#30]).** Signed `.pkg` builds run the same two
+helpers on the release binaries and ship the app as a second component
+installed to `/Applications`, selected only on macOS 27 and later
+([packaging.md](packaging.md#the-pkg)). The pkg registers nothing per
+user: each user runs `container-mount fskit install` once (the CLI
+finds `/Applications/ContainerMount.app`, then `~/Applications`) and
+turns on the module in System Settings. A development copy in
+`~/Applications` and the pkg's copy share bundle ids, so keep one.
 
 `--install` copies the app to `~/Applications` and runs its own
 `ContainerMount fskit install`, which writes the agent plist (pointing
@@ -490,9 +510,9 @@ To land in [security.md](security.md) with the code:
   read-only mode (mount-backends) is the stronger version for
   snapshots.
 - **Ad-hoc builds** only check that the bundle builds and signs; they
-  can't be enabled. The agent's peer check pins the module's identifier
-  only, not its team, so a development-signed and an ad-hoc module
-  pass alike.
+  can't be enabled. Profile-signed builds pin the peer's team as well
+  as its identifier ([The agent](#the-agent)); ad-hoc ones carry no
+  team to pin.
 
 ## Phases
 
@@ -503,7 +523,7 @@ To land in [security.md](security.md) with the code:
 | 1     | remaining checks: live mount options; `-o suid` ([#28])                | live-mount checks pass                     |
 | 2     | writes: create, mkdir, rename, remove, setattr, links, xattrs ([#29])  | Finder copy in and out, `git clone` inside |
 | 3     | `attach`/`detach`/`list` ([#20])                                       | `container mount web ~/mnt`                |
-| 4     | Developer ID signing, `.pkg` payload, notices, team pin ([#30], [#31]) | release gate with the app in the payload   |
+| 4     | Developer ID signing, `.pkg` payload, notices, team pin ([#30], [#31]) | notarized pkg installs a mountable app     |
 | 5     | inotify events -> `FSVolumeDataCacheHandler` ([#8])                    | guest edits show without remount           |
 | later | reconnect ([#32])                                                      | TBD                                        |
 
@@ -523,10 +543,6 @@ Answered by the first rebuild (2026-12-01): enabling the module does
 **not** persist — replacing the app drops both its pluginkit
 registration and the System Settings switch, so every reinstall needs
 `fskit install` and the toggle again.
-
-- Pinning the team in the agent's peer requirement once every
-  mountable build is profile-signed (the identifier alone today)
-  ([#31]).
 
 [#7]: https://github.com/daphnediane/container-mount/issues/7
 [#8]: https://github.com/daphnediane/container-mount/issues/8

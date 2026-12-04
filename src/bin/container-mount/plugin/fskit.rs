@@ -11,7 +11,8 @@
 //! (its `CFBundleExecutable`), so the agent, the module beside it, and
 //! the servers in its Resources are one build. `agent` is what launchd
 //! starts on the module's first lookup of [`agent::SERVICE`]; `install`
-//! registers the app the running binary belongs to.
+//! registers the app the running binary belongs to — or, run from
+//! outside one (the pkg's `/usr/local/bin` copy), the installed app.
 
 use std::fs;
 use std::io::Write;
@@ -29,7 +30,7 @@ use super::engine;
 const LABEL: &str = "io.github.daphnediane.container-mount.agent";
 
 /// The module's bundle id, which `pluginkit` knows it by.
-const MODULE_ID: &str = "io.github.daphnediane.container-mount.fskit";
+const MODULE_ID: &str = agent::MODULE_ID;
 
 const APPEX: &str = "ContainerMount.appex";
 
@@ -37,11 +38,13 @@ const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Fram
                           LaunchServices.framework/Support/lsregister";
 
 const USAGE: &str = "\
-usage: container-mount fskit COMMAND   (run from ContainerMount.app)
+usage: container-mount fskit COMMAND
 
-  install     register this app's FSKit module and its launchd agent
+  install     register ContainerMount.app's FSKit module and its launchd
+              agent (this binary's app, else /Applications, ~/Applications)
   uninstall   remove both registrations
   status      show what's registered
+  requirements  print the code requirements the module and agent pin
   settings    open System Settings at File System Extensions
   agent       the agent itself (started by launchd, not by hand)
 
@@ -55,6 +58,11 @@ pub fn run(args: &[String]) -> Result<()> {
         Some("install") => install(),
         Some("uninstall") => uninstall(),
         Some("status") => status(),
+        Some("requirements") => {
+            println!("module: {}", agent::module_requirement());
+            println!("agent:  {}", agent::agent_requirement());
+            Ok(())
+        }
         Some("settings") => super::mountfs::open_settings(),
         Some("-h" | "--help") => {
             println!("{USAGE}");
@@ -65,7 +73,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 fn serve() -> ! {
-    agent::serve(Some(agent::MODULE_REQUIREMENT), |req| {
+    agent::serve(Some(&agent::module_requirement()), |req| {
         handle(&req).map_err(|e| format!("{e:#}"))
     })
 }
@@ -95,23 +103,40 @@ fn handle(req: &Request) -> Result<Granted> {
     })
 }
 
-/// The app bundle the running binary is the executable of.
+/// The app bundle the running binary is the executable of, or — run
+/// from elsewhere, as `/usr/local/bin/container-mount` — the installed
+/// app: the pkg's `/Applications` copy, then a `~/Applications` one.
 fn this_app() -> Result<PathBuf> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    let app = exe
-        .parent()
+    if let Some(app) = app_of(&exe) {
+        return Ok(app.to_path_buf());
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    installed_app(Path::new("/Applications"), home.as_deref()).with_context(|| {
+        format!(
+            "{} isn't inside ContainerMount.app and no installed app was found — install \
+             the .pkg (macOS 27+), or build one with scripts/build-fskit.sh --install",
+            exe.display()
+        )
+    })
+}
+
+/// `X.app` when `exe` is `X.app/Contents/MacOS/…`.
+fn app_of(exe: &Path) -> Option<&Path> {
+    exe.parent()
         .filter(|d| d.ends_with("Contents/MacOS"))
         .and_then(Path::parent)
         .and_then(Path::parent)
         .filter(|a| a.extension().is_some_and(|e| e == "app"))
-        .with_context(|| {
-            format!(
-                "{} isn't inside ContainerMount.app — build and install the app with \
-                 scripts/build-fskit.sh --install, then run its own copy",
-                exe.display()
-            )
-        })?;
-    Ok(app.to_path_buf())
+}
+
+/// The first `ContainerMount.app` (with its module) under `system`,
+/// then `home/Applications`.
+fn installed_app(system: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    std::iter::once(system.to_path_buf())
+        .chain(home.map(|h| h.join("Applications")))
+        .map(|dir| dir.join("ContainerMount.app"))
+        .find(|app| app.join("Contents/Extensions").join(APPEX).is_dir())
 }
 
 fn plist_path() -> Result<PathBuf> {
@@ -286,5 +311,41 @@ mod tests {
         ));
         assert!(p.contains(&format!("<key>{}</key>", agent::SERVICE)));
         assert!(p.contains("<string>agent</string>"));
+    }
+
+    #[test]
+    fn test_app_of_takes_the_bundle_of_its_executable() {
+        assert_eq!(
+            app_of(Path::new(
+                "/x/ContainerMount.app/Contents/MacOS/ContainerMount"
+            )),
+            Some(Path::new("/x/ContainerMount.app"))
+        );
+        assert_eq!(app_of(Path::new("/usr/local/bin/container-mount")), None);
+    }
+
+    #[test]
+    fn test_installed_app_prefers_the_system_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("sys");
+        let home = root.path().join("home");
+        let make = |dir: &Path| {
+            fs::create_dir_all(
+                dir.join("ContainerMount.app/Contents/Extensions")
+                    .join(APPEX),
+            )
+            .unwrap();
+        };
+        assert_eq!(installed_app(&system, Some(&home)), None);
+        make(&home.join("Applications"));
+        assert_eq!(
+            installed_app(&system, Some(&home)),
+            Some(home.join("Applications/ContainerMount.app"))
+        );
+        make(&system);
+        assert_eq!(
+            installed_app(&system, Some(&home)),
+            Some(system.join("ContainerMount.app"))
+        );
     }
 }

@@ -25,11 +25,14 @@ process](https://github.com/daphnediane/container-distro/blob/main/docs/design/r
 
 ## Cutting a release (from `main`)
 
-1. Run the gate: `scripts/release-gate.sh` — fmt, clippy on host *and*
-   both musl targets, release musl builds, `cargo test`, shell syntax,
-   `cargo audit`, `cargo deny`, `THIRD-PARTY-NOTICES.yaml` freshness
-   (regenerate with `cargo bundle-licenses -f yaml -o
-   THIRD-PARTY-NOTICES.yaml` if stale), `tests/e2e.sh` when an OCI
+1. Run the gate: `scripts/release-gate.sh` — fmt, clippy on host
+   (with and without `fskit`) *and* both musl targets, release musl
+   builds, `cargo test` (with and without `fskit`), an ad-hoc
+   `ContainerMount.app` build, shell syntax, `cargo audit`, `cargo
+   deny`, `THIRD-PARTY-NOTICES.yaml` freshness (regenerate with `cargo
+   bundle-licenses -f yaml --features fskit -p THIRD-PARTY-NOTICES.yaml
+   -o THIRD-PARTY-NOTICES.yaml` if stale; `-p` keeps the hand-filled
+   objc2 license texts), `tests/e2e.sh` when an OCI
    engine is up, and `tests/plugin-e2e.sh` when Apple `container` is
    running (`PLUGIN_E2E_MACHINE=1` adds the slow machine target — run
    it at least once per release). Confirm [work] lists only still-open work and the

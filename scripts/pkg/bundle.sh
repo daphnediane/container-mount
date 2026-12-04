@@ -12,6 +12,12 @@
 # Requires $PKG_VERSION (and reads $PROV_SUFFIX) for artifact naming —
 # export the pkg/name.sh values. Signing is env-driven like the rest
 # of the pipeline; unsigned outputs are name-mangled `-unsigned`.
+#
+# ContainerMount.app (the FSKit front end) joins the pkg as a second
+# component, installed to /Applications on macOS 27 and later, only
+# when $FSKIT_PROFILE is set — the pkg/fskit-profile.sh values
+# (FSKIT_PROFILE, FSKIT_IDENTITY, FSKIT_APP_ID, FSKIT_TEAM). Without a
+# profile the module can't be enabled, so unsigned builds leave it out.
 set -eu
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -33,6 +39,8 @@ prov_suffix=${PROV_SUFFIX:-}
 
 COMPONENT=container-mount-core.pkg
 IDENTIFIER=io.github.daphnediane.container-mount
+APP_COMPONENT=container-mount-app.pkg
+APP_IDENTIFIER=io.github.daphnediane.container-mount.app
 TARGET=aarch64-apple-darwin
 CATALOG="$OUT/collect"
 # collect.sh stages the servers as <triple>/container-mount here.
@@ -67,9 +75,11 @@ cp "$CATALOG/LICENSE" "$CATALOG/THIRD-PARTY-NOTICES.yaml" \
     --plugin-dir "$PAYLOAD/libexec/container-plugins"
 
 step "pkgbuild"
-# The component pkg is an intermediate, not a release asset — keep it
-# in a subdir so a scratch/pkg/container-mount-*.pkg glob can't pick it up.
+# The component pkgs are intermediates, not release assets — keep them
+# in a subdir so a scratch/pkg/container-mount-*.pkg glob can't pick
+# them up.
 COMPONENT_DIR=$OUT/component
+rm -rf "$COMPONENT_DIR"
 mkdir -p "$COMPONENT_DIR"
 pkgbuild --root "$PAYLOAD" \
     --identifier "$IDENTIFIER" \
@@ -78,8 +88,47 @@ pkgbuild --root "$PAYLOAD" \
     --ownership recommended \
     "$COMPONENT_DIR/$COMPONENT"
 
+APP_ROOT=$OUT/app-root
+rm -rf "$APP_ROOT"
+if [ -n "${FSKIT_PROFILE:-}" ]; then
+    step "ContainerMount.app"
+    # Same client binary (just signed above) as the app's executable,
+    # so the pkg's CLI, plugin, and agent are one build; the app's own
+    # copy is re-signed with the profile's identity and entitlements.
+    mkdir -p "$APP_ROOT"
+    "$HERE/fskit-app.sh" --out "$APP_ROOT/ContainerMount.app" \
+        --version "$version" \
+        --agent "$OUT/bin/container-mount" \
+        --module "$OUT/bin/container-mount-fskit" \
+        --servers "$SERVERS" --templates "$CATALOG/fskit" \
+        --profile "$FSKIT_PROFILE" --identity "$FSKIT_IDENTITY" \
+        --app-id "$FSKIT_APP_ID" --team "$FSKIT_TEAM"
+    # Not relocatable: by default Installer moves a bundle to wherever
+    # LaunchServices last saw that bundle id — a dev copy in
+    # ~/Applications or a build tree would get overwritten instead.
+    APP_PLIST=$OUT/app-component.plist
+    pkgbuild --analyze --root "$APP_ROOT" "$APP_PLIST"
+    plutil -replace 0.BundleIsRelocatable -bool NO "$APP_PLIST"
+    plutil -replace 0.BundleOverwriteAction -string upgrade "$APP_PLIST"
+    pkgbuild --root "$APP_ROOT" \
+        --component-plist "$APP_PLIST" \
+        --identifier "$APP_IDENTIFIER" \
+        --version "$version" \
+        --install-location /Applications \
+        --ownership recommended \
+        "$COMPONENT_DIR/$APP_COMPONENT"
+fi
+
 step "productbuild"
-sed -e "s/@VERSION@/$version/g" -e "s/@COMPONENT@/$COMPONENT/" \
+# The FSKit choice is fenced by @FSKIT_BEGIN@/@FSKIT_END@ comment lines;
+# a build without the app drops the fence's contents.
+if [ -n "${FSKIT_PROFILE:-}" ]; then
+    FENCE='/@FSKIT_BEGIN@/d; /@FSKIT_END@/d'
+else
+    FENCE='/@FSKIT_BEGIN@/,/@FSKIT_END@/d'
+fi
+sed -e "$FENCE" -e "s/@VERSION@/$version/g" -e "s/@COMPONENT@/$COMPONENT/" \
+    -e "s/@APP_COMPONENT@/$APP_COMPONENT/" \
     "$CATALOG/Distribution.xml" > "$OUT/Distribution.xml"
 # productbuild --resources takes a dir — assemble it fresh so the
 # generated license screen can live next to the committed pages.
@@ -170,7 +219,10 @@ if [ -n "${CODESIGN_IDENTITY:-}" ]; then
 fi
 
 step "summary"
-pkgutil --payload-files "$COMPONENT_DIR/$COMPONENT" | sed 's/^/  /'
+for c in "$COMPONENT_DIR"/*.pkg; do
+    echo "  $(basename "$c"):"
+    pkgutil --payload-files "$c" | sed 's/^/    /'
+done
 SUMMARY_FILES="$OUT/$PKG_NAME.pkg $OUT/$TAR_NAME $OUT/$SERVERS_NAME"
 [ -f "$OUT/$TAR_NAME.sig" ] && SUMMARY_FILES="$SUMMARY_FILES $OUT/$TAR_NAME.sig"
 [ -f "$OUT/$TAR_NAME.asc" ] && SUMMARY_FILES="$SUMMARY_FILES $OUT/$TAR_NAME.asc"

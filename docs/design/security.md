@@ -67,9 +67,17 @@ generates the token, and passes the client its arguments.
   service that inspects, copies into, and execs a root server in any
   running container, then hands back the stream and token — the
   plugin's own reach. It pins the module's code identifier and the
-  module pins the agent's, by identifier only (not yet the team);
-  either way a same-user process could run `container mount` itself
-  ([fskit.md](fskit.md#the-agent)).
+  module pins the agent's; a profile-signed build also requires an
+  Apple-issued certificate from the team it was signed by (stamped at
+  build time, #31), so a binary carrying our identifier but signed by
+  another team or ad-hoc fails the pin. An unstamped (ad-hoc) build
+  pins the identifier only, but can't be enabled or mount. Either way
+  a same-user process could run `container mount` itself
+  ([fskit.md](fskit.md#the-agent)). The pkg installs the app
+  root-owned in `/Applications`, so the agent plist `fskit install`
+  writes points at an executable the user can't replace; a
+  development copy in `~/Applications` is user-writable, like any
+  other per-user tool.
 - **FSKit mounts ignore ownership by default.** A user's `mount -F`
   comes up `noowners` (with `nosuid,nodev`), the macOS convention for
   removable volumes: every guest file appears owned by whoever looks,

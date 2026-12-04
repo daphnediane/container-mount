@@ -6,7 +6,8 @@
 #   scripts/upload-release-artifacts.sh vX.Y.Z
 #
 # The server bundle isn't touched: it has no signed variant, so CI's
-# copy stays.
+# copy stays. Signed uploads also require the pkg to carry
+# ContainerMount.app, Developer ID signed.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -29,6 +30,18 @@ asc="$tarball.asc"
 [ -f "$sig" ] || { echo "missing $sig — run scripts/build-pkg-signed.sh first" >&2; exit 1; }
 pkgutil --check-signature "$pkg" | grep -q "Developer ID Installer" || {
     echo "$pkg is not Developer-ID signed — refusing to upload it as the signed asset" >&2
+    exit 1
+}
+# A release ships ContainerMount.app (macOS 27+), signed for
+# distribution: a --no-fskit or development-profile test build is not
+# the release.
+xar -tf "$pkg" | grep -qx 'container-mount-app.pkg/Payload' || {
+    echo "$pkg carries no ContainerMount.app component (a --no-fskit build?) — refusing to upload it" >&2
+    exit 1
+}
+app=scratch/pkg/app-root/ContainerMount.app
+codesign -dvv "$app" 2>&1 | grep -q "^Authority=Developer ID Application" || {
+    echo "$app (the pkg's app) is not Developer ID signed — refusing to upload it" >&2
     exit 1
 }
 xcrun stapler validate -q "$pkg" || {

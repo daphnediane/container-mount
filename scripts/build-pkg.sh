@@ -18,6 +18,11 @@
 #                                                   with .sig (+ .asc)
 #   container-mount-<triple>-v<ver>-unsigned.tar.gz  — unsigned variant
 #
+# Signed pkgs also carry ContainerMount.app (the FSKit front end,
+# docs/design/fskit.md), installed to /Applications on macOS 27+. Its
+# module needs a provisioning profile (pkg/fskit-profile.sh picks
+# one); unsigned builds leave the app out.
+#
 # Signing is auto-detected (docs/design/packaging.md):
 #   --sign           require signing — fail when the identities are absent
 #   --no-sign        force the -unsigned artifacts even with certs present
@@ -27,12 +32,19 @@
 #                    artifacts get -<hash>/-dirty name mangling
 #   --no-worktree    build in place but keep the tag+clean requirement
 #                    (re-checked before bundling signs anything)
+#   --no-fskit       sign without ContainerMount.app (otherwise a signed
+#                    build fails when no usable profile is found)
 #   CODESIGN_IDENTITY  signs the container-mount binary (default: a
 #                      "Developer ID Application" keychain identity, if
 #                      present)
 #   PKG_SIGN_IDENTITY  signs the .pkg (default: "Developer ID Installer")
 #   NOTARY_PROFILE     notarytool keychain profile — when set, the signed
 #                      pkg is notarized and stapled
+#   FSKIT_PROFILE      provisioning profile for the FSKit module (default:
+#                      the newest usable one in Xcode's profile folder).
+#                      Notarizing requires a Developer ID profile issued
+#                      for CODESIGN_IDENTITY; a development profile only
+#                      serves unnotarized test builds
 #   GPG_KEY_ID         optional — an armored `gpg --detach-sign` .asc for
 #                      the tarball, next to its detached code signature
 # The musl servers are ELF — they can't carry a Mac signature; their
@@ -55,6 +67,7 @@ SKIP_BUILD=
 SIGN=auto
 ALLOW_DIRTY=
 NO_WORKTREE=
+NO_FSKIT=
 for arg in "$@"; do
     case "$arg" in
         --skip-build) SKIP_BUILD=1 ;;
@@ -62,7 +75,8 @@ for arg in "$@"; do
         --no-sign) SIGN=0 ;;
         --allow-dirty) ALLOW_DIRTY=1 ;;
         --no-worktree) NO_WORKTREE=1 ;;
-        *) echo "usage: $0 [--skip-build] [--sign|--no-sign] [--allow-dirty|--no-worktree]" >&2; exit 2 ;;
+        --no-fskit) NO_FSKIT=1 ;;
+        *) echo "usage: $0 [--skip-build] [--sign|--no-sign] [--allow-dirty|--no-worktree] [--no-fskit]" >&2; exit 2 ;;
     esac
 done
 
@@ -111,6 +125,33 @@ if [ "$SIGN" = auto ] && [ -n "$PROV_STATUS" ]; then
     CODESIGN_IDENTITY=
     PKG_SIGN_IDENTITY=
 fi
+
+# ContainerMount.app rides along with a signed build. Resolve its
+# profile now — before compiling — because the team it names is
+# stamped into the binaries as the module/agent pin (#31), and a
+# missing profile should fail before a full cargo run.
+FSKIT_WANT=${FSKIT_PROFILE:-}
+FSKIT_PROFILE= FSKIT_KIND= FSKIT_TEAM= FSKIT_APP_ID= FSKIT_IDENTITY=
+if [ -n "$CODESIGN_IDENTITY" ] && [ -z "$NO_FSKIT" ]; then
+    # Notarization takes only Developer ID signatures, and the whole
+    # release should carry one signer.
+    if [ -n "$NOTARY_PROFILE" ]; then
+        set -- --kind developer-id --identity "$CODESIGN_IDENTITY"
+    else
+        set --
+    fi
+    fskit_vars=$("$PKG/fskit-profile.sh" ${FSKIT_WANT:+--profile "$FSKIT_WANT"} "$@") || {
+        echo "  a signed build ships ContainerMount.app — add a profile (DEV.md \"The FSKit app\")," >&2
+        echo "  or pass --no-fskit to sign without it" >&2
+        exit 1
+    }
+    eval "$fskit_vars"
+    echo "fskit profile: $FSKIT_PROFILE ($FSKIT_KIND, team $FSKIT_TEAM)"
+    [ "$FSKIT_KIND" = developer-id ] ||
+        echo "  note: a $FSKIT_KIND profile — this pkg can't be notarized" >&2
+fi
+CONTAINER_MOUNT_TEAM_ID=$FSKIT_TEAM
+export FSKIT_PROFILE FSKIT_KIND FSKIT_TEAM FSKIT_APP_ID FSKIT_IDENTITY CONTAINER_MOUNT_TEAM_ID
 
 # A clean checkout builds inside a worktree — of the `v<version>` tag
 # when it exists, else of HEAD itself (a dev build, named -<hash>) —

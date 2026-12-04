@@ -29,7 +29,7 @@ and audited against the commit log.
   modes, `rdonly`, option rejection, `suid`, and the write ops
   (create, rename, remove, links, xattrs); on macOS 27 `name=` is not
   yet honored, since mount options arrive after the volume name is
-  fixed. The signed `.pkg` comes later ([#7]).
+  fixed. Early alpha ([#7]).
 
 - **`container mount attach` / `detach` / `list` ([#20]):** the plugin
   attaches a running container as a real volume — `container mount
@@ -54,6 +54,18 @@ and audited against the commit log.
   `Reply::Opened` carries `watched`, so hosts only grant caching
   where a watch actually landed.
 
+- **`ContainerMount.app` in the signed `.pkg` ([#30]):** on macOS 27
+  and later the installer also places the FSKit app in
+  `/Applications` — module, agent, and their own guest servers,
+  Developer ID signed with its provisioning profile and notarized with
+  the pkg. Each user then runs `container-mount fskit install` once
+  (the CLI finds the installed app) and enables the module in System
+  Settings. Release host builds carry the `fskit` feature, the
+  uninstaller removes the app (unregistering it for the invoking user
+  first), and `THIRD-PARTY-NOTICES.yaml` and the SBOM now cover the
+  objc2 crates. Older macOS and unsigned builds install without the
+  app.
+
 ### Changed
 
 - **Default eject on FSKit session loss (#32):** the serving module now
@@ -65,6 +77,15 @@ and audited against the commit log.
   stop remove the mount, existing cached-file descriptors fail with
   `EIO`, another mount stays usable, and a fresh mount after container
   restart works at the same mount point.
+
+- **FSKit module and agent pin each other's team ([#31]):** besides the
+  code identifier, a profile-signed build now requires its peer to
+  carry an Apple-issued certificate from the team it was signed by,
+  so a binary with our identifier signed by another team or ad-hoc is
+  refused. The team is stamped at build time
+  (`CONTAINER_MOUNT_TEAM_ID`, set from the provisioning profile by
+  `scripts/build-fskit.sh`), so a fork signing with its own team pins
+  its own; `ContainerMount fskit requirements` prints both pins.
 
 - The protocol's attributes carry the guest device (`dev`), so a mount
   can tell files on different guest filesystems apart. A wire change:
@@ -150,3 +171,7 @@ that differ on the wire apart, with a clear error.
 [#2]: https://github.com/daphnediane/container-mount/issues/2
 [#3]: https://github.com/daphnediane/container-mount/issues/3
 [#7]: https://github.com/daphnediane/container-mount/issues/7
+[#8]: https://github.com/daphnediane/container-mount/issues/8
+[#20]: https://github.com/daphnediane/container-mount/issues/20
+[#30]: https://github.com/daphnediane/container-mount/issues/30
+[#31]: https://github.com/daphnediane/container-mount/issues/31

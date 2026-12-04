@@ -6,9 +6,10 @@
 # Upload the result over the draft release with
 # scripts/upload-release-artifacts.sh (docs/design/release.md).
 # --no-notarize signs everything but skips the notary submission, for
-# testing the signed install without the round trip; the upload script
-# refuses the result. Other args pass through (--skip-build,
-# --allow-dirty, etc).
+# testing the signed install without the round trip (and then accepts
+# a development FSKit profile); the upload script refuses the result.
+# Other args pass through (--skip-build, --allow-dirty, --no-fskit,
+# etc).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -39,8 +40,11 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 # GPG_KEY_ID is optional — when set, build-pkg.sh emits the tarball's
-# .asc next to the code-signature .sig.
-export CODESIGN_IDENTITY PKG_SIGN_IDENTITY NOTARY_PROFILE GPG_KEY_ID
+# .asc next to the code-signature .sig. FSKIT_PROFILE is optional too:
+# without it build-pkg.sh picks the newest usable profile in Xcode's
+# folder (a Developer ID one, since this build notarizes).
+: "${GPG_KEY_ID:=}" "${FSKIT_PROFILE:=}"
+export CODESIGN_IDENTITY PKG_SIGN_IDENTITY NOTARY_PROFILE GPG_KEY_ID FSKIT_PROFILE
 
 # Official artifacts always carry the SBOM + embedded dep tree —
 # build-pkg.sh treats the plugins as optional, the signed path doesn't.

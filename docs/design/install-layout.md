@@ -24,6 +24,13 @@ share/man/man1/container-mount*.1                     clap-feature builds
 bin/uninstall-container-mount.sh, bin/update-container-mount.sh   pkg only
 ```
 
+The signed pkg adds `/Applications/ContainerMount.app` on macOS 27 and
+later — the FSKit front end, a self-contained bundle with its own
+copies of the guest servers under `Contents/Resources/container-mount/`
+([fskit.md](fskit.md#the-agent)). Its per-user registration (a launchd
+agent plist in `~/Library/LaunchAgents` and a pluginkit entry) comes
+from `container-mount fskit install`, not the pkg.
+
 The `container mount` plugin is a second, self-contained root inside
 `container`'s plugin directory (`<container
 prefix>/libexec/container-plugins/`), written by `install-all` /

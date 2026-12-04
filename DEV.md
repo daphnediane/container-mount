@@ -74,17 +74,30 @@ umount ~/mnt/TARGET
 ~/Applications/ContainerMount.app/Contents/MacOS/ContainerMount fskit uninstall
 ```
 
+The release pkg builds the same bundle through the same helpers
+(`scripts/pkg/fskit-profile.sh`, `scripts/pkg/fskit-app.sh`) and installs
+it to `/Applications` ([docs/design/packaging.md]). Don't keep a
+`build-fskit.sh --install` copy in `~/Applications` next to a pkg
+install: both register the same bundle ids, and `fskit install` from
+the CLI prefers `/Applications`.
+
 Signing needs a provisioning profile for the App ID
 `io.github.daphnediane.container-mount.fskit` with the **FSKit Module**
 capability (developer portal → Certificates, IDs & Profiles). Prefer a
 **Developer ID** profile (Profiles → Distribution → Developer ID, with
 the Developer ID Application certificate): it isn't tied to registered
-Macs and is the one releases use. A macOS App Development profile
+Macs and is the one releases use — a notarized pkg requires one,
+issued for the same certificate as `CODESIGN_IDENTITY`. A profile is a
+plain file, not a keychain item; only its certificate's private key
+lives in the keychain. A macOS App Development profile
 works too, on the Macs it lists. Put the profile in
 `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`; the script
 picks the newest usable one there, Developer ID first, and signs with
 its certificate (or pass `--profile PATH`). Nothing here notarizes;
-notarization only matters to Gatekeeper on downloaded copies.
+notarization only matters to Gatekeeper on downloaded copies. The
+profile's team is stamped into the binaries (`CONTAINER_MOUNT_TEAM_ID`)
+as the module/agent peer pin (#31); `ContainerMount fskit requirements`
+shows it.
 `--adhoc` skips the profile and only checks that the bundle builds and
 signs: System Settings won't keep an unprovisioned module enabled.
 
@@ -129,8 +142,11 @@ unsigned ones `-unsigned`. `scripts/build-pkg-signed.sh` wraps it
 with the maintainer's Developer ID identities (and optional
 `GPG_KEY_ID`) from the gitignored `packaging/signing.local.conf`;
 signed builds also emit a detached code signature for the tarball
-(`*.tar.gz.sig`) plus a GPG `.asc`; `--no-notarize` signs everything
-but skips the notary round trip, for testing. `scripts/upload-release-artifacts.sh
+(`*.tar.gz.sig`) plus a GPG `.asc`, and carry `ContainerMount.app`
+(set `FSKIT_PROFILE` there, or let the newest usable profile be
+picked; `--no-fskit` leaves the app out); `--no-notarize` signs
+everything but skips the notary round trip, for testing, and then also
+accepts a development profile. `scripts/upload-release-artifacts.sh
 vX.Y.Z` verifies them (and refuses a pkg without a stapled ticket) and swaps the CI-built unsigned assets on the
 draft release — see [docs/design/packaging.md] and
 [docs/design/release.md].

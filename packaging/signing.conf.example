@@ -11,6 +11,13 @@ CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 PKG_SIGN_IDENTITY="Developer ID Installer: Your Name (TEAMID)"
 NOTARY_PROFILE="my-keychain-profile"
 
+# Optional: the FSKit module's provisioning profile (Developer ID, for
+# App ID io.github.daphnediane.container-mount.fskit with the FSKit
+# Module capability, issued for the CODESIGN_IDENTITY certificate).
+# Default: the newest usable one in
+# ~/Library/Developer/Xcode/UserData/Provisioning Profiles/.
+#FSKIT_PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/ContainerMount_Developer_ID.provisionprofile"
+
 # Optional: also emit a `gpg --detach-sign` .asc for the binstall
 # tarball (the code-signature .sig needs no extra config). A key id,
 # fingerprint, or uid gpg accepts for --local-user all work.

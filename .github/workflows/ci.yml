@@ -33,9 +33,12 @@ jobs:
           # no cross C toolchain needed.
           targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: sh -n tests/*.sh scripts/*.sh
+      - run: sh -n tests/*.sh scripts/*.sh scripts/pkg/*.sh packaging/*.sh
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Release host builds carry the FSKit front end (objc2); lint it
+      # here so an SDK or binding break shows before tag time.
+      - run: cargo clippy --workspace --all-targets --features fskit -- -D warnings
       # The Linux-only server code is cfg'd out of the host build;
       # lint and build it for both musl targets.
       - run: cargo clippy --target aarch64-unknown-linux-musl --all-targets -- -D warnings
